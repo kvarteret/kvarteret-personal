@@ -131,3 +131,9 @@ msgstr "Photo size must be at least 32 pixels."
 
 msgid "Supabase credentials are required for storage integration."
 msgstr "Supabase credentials are required for storage integration."
+
+msgid "Internal benefits"
+msgstr "Internal benefits"
+
+msgid "Approved contract"
+msgstr "Approved contract"

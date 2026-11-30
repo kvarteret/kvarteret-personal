@@ -1,5 +1,7 @@
 <section class="app-panel">
   {% set is_editing = editing_assignment is not none %}
+  {% set ui_locale = page_lang if page_lang is defined else 'nb' %}
+  {% set active_contract_label, inactive_contract_label = contract_signed_labels(ui_locale) %}
   <div class="mb-5 flex items-center justify-between gap-3">
     <div class="flex flex-wrap items-center gap-3">
       <h2 class="text-2xl font-medium tracking-tight text-stone-900">Historikk</h2>
@@ -38,7 +40,7 @@
       {% include "components/volunteers/volunteer_role_assignment_form_fields.html" %}
       <label class="inline-flex items-center gap-3 text-sm text-stone-700">
         <input class="h-4 w-4 accent-kvarteret-red" name="contract_signed" type="checkbox" value="true">
-        Signert kontrakt
+        <span data-contract-label data-active-semester="{{ current_semester_code }}" data-active-label="{{ active_contract_label }}" data-inactive-label="{{ inactive_contract_label }}">{{ contract_signed_label(default_year * 10 + default_term, current_semester_code, locale=ui_locale) }}</span>
       </label>
       <div>
         <button class="app-button" type="submit">Legg til nytt verv</button>
@@ -58,7 +60,7 @@
               <span class="inline-flex items-center rounded-full bg-white px-3 py-1 font-medium text-stone-700 shadow-sm">{{ assignment.semester_label }}</span>
               <span class="inline-flex items-center rounded-full bg-kvarteret-sand px-3 py-1 font-medium text-kvarteret-night shadow-sm">{{ assignment.pingvin_points }} pingvinpoeng</span>
               <span class="inline-flex items-center rounded-full px-3 py-1 font-medium shadow-sm {% if assignment.contract_signed %}bg-emerald-100 text-emerald-800{% else %}bg-stone-200 text-stone-700{% endif %}">
-                {% if assignment.contract_signed %}Signert kontrakt{% else %}Ikke signert{% endif %}
+                {% if assignment.contract_signed %}{{ contract_signed_label(assignment.semester_code, current_semester_code, locale=ui_locale) }}{% else %}Ikke signert{% endif %}
               </span>
             </div>
           </div>
@@ -119,7 +121,7 @@
             {% include "components/volunteers/volunteer_role_assignment_form_fields.html" %}
             <label class="inline-flex items-center gap-3 text-sm text-stone-700">
               <input class="h-4 w-4 accent-kvarteret-red" name="contract_signed" type="checkbox" value="true" {% if assignment.contract_signed %}checked{% endif %}>
-              Signert kontrakt
+              <span data-contract-label data-active-semester="{{ current_semester_code }}" data-active-label="{{ active_contract_label }}" data-inactive-label="{{ inactive_contract_label }}">{{ contract_signed_label(assignment.semester_code, current_semester_code, locale=ui_locale) }}</span>
             </label>
             <div>
               <button class="app-button" type="submit">Lagre verv</button>

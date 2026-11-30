@@ -11,7 +11,7 @@
       <a class="font-medium text-stone-900 hover:text-kvarteret-red" href="/volunteers/{{ member.volunteer_id }}">{{ member.volunteer_name }}</a>
     </div>
     <span class="text-sm text-stone-500">{{ member.role_name or "Ingen rolle" }}</span>
-    <span class="text-sm text-stone-500">{% if member.contract_signed %}Signert kontrakt{% else %}Ikke signert{% endif %}</span>
+    <span class="text-sm text-stone-500">{% if member.contract_signed %}{{ contract_signed_label(member.semester_code, locale=page_lang if page_lang is defined else 'nb') }}{% else %}Ikke signert{% endif %}</span>
     {% if can_manage_group %}
       <div class="flex md:justify-end">
         <form

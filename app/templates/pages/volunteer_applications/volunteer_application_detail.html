@@ -123,9 +123,11 @@
                   {% set role_field_name = 'accepted_role_id' %}
                   {% set role_required = true %}
                   {% include "components/volunteer_applications/volunteer_application_assignment_fields.html" %}
+                  {% set ui_locale = page_lang if page_lang is defined else 'nb' %}
+                  {% set active_contract_label, inactive_contract_label = contract_signed_labels(ui_locale) %}
                   <label class="inline-flex items-center gap-3 text-stone-700">
                     <input class="h-5 w-5 accent-kvarteret-red" name="contract_signed" type="checkbox" value="true">
-                    Signert kontrakt
+                    <span data-contract-label data-active-semester="{{ current_semester_code }}" data-active-label="{{ active_contract_label }}" data-inactive-label="{{ inactive_contract_label }}">{{ contract_signed_label(current_semester_code, current_semester_code, locale=ui_locale) }}</span>
                   </label>
                   <div class="grid gap-3 sm:grid-cols-2">
                     <button class="app-button" type="submit">Oppgrader til frivillig</button>

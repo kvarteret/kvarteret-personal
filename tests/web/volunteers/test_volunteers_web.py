@@ -981,3 +981,71 @@ def test_role_fragment_accepts_empty_optional_selections_and_logs_invalid_input(
     assert len(records) == 1
     assert records[0].event_data["validation_fields"] == "query.role_id"
     assert "private-value" not in str(records[0].event_data)
+
+
+def test_role_assignment_contract_label_depends_on_active_semester() -> None:
+    from app.shared.semester import get_current_semester_code
+    from app.web.i18n import translate_public
+    from app.web.templates import contract_signed_label, contract_signed_labels
+
+    active_semester = get_current_semester_code()
+    inactive_semester = active_semester - 10
+    assert contract_signed_labels("nb") == ("Interngoder", "Godkjent kontrakt")
+    assert contract_signed_labels("en") == ("Internal benefits", "Approved contract")
+    assert contract_signed_label(active_semester, active_semester) == "Interngoder"
+    assert contract_signed_label(inactive_semester, active_semester) == "Godkjent kontrakt"
+    assert contract_signed_label(active_semester, active_semester, locale="en") == "Internal benefits"
+    assert contract_signed_label(inactive_semester, active_semester, locale="en-US") == "Approved contract"
+    assert translate_public("nb", "Internal benefits") == "Interngoder"
+    assert translate_public("nb", "Approved contract") == "Godkjent kontrakt"
+    assert translate_public("en", "Internal benefits") == "Internal benefits"
+    assert translate_public("en", "Approved contract") == "Approved contract"
+
+    class MultiSemesterVolunteersService(FakeVolunteersService):
+        async def list_role_assignments(self, volunteer_id: int, limit: int = 12) -> list[RoleAssignmentItem]:
+            return [
+                RoleAssignmentItem(
+                    history_id=5,
+                    group_id=9,
+                    group_name="Bar",
+                    role_id=2,
+                    role_name="Shift lead",
+                    pingvin_points=4,
+                    semester_code=active_semester,
+                    semester_label="Active",
+                    contract_signed=True,
+                ),
+                RoleAssignmentItem(
+                    history_id=6,
+                    group_id=9,
+                    group_name="Bar",
+                    role_id=2,
+                    role_name="Old lead",
+                    pingvin_points=4,
+                    semester_code=inactive_semester,
+                    semester_label="Previous",
+                    contract_signed=True,
+                ),
+            ]
+
+    app = create_app()
+    override_authenticated_user(app, make_authenticated_user())
+    service = MultiSemesterVolunteersService()
+    app.dependency_overrides[get_volunteers_service] = lambda: service
+    app.dependency_overrides[get_role_assignments_service] = lambda: service
+    app.dependency_overrides[get_courses_service] = lambda: FakeCoursesService()
+    app.dependency_overrides[get_groups_service] = lambda: FakeGroupsService()
+    client = TestClient(app)
+
+    response = client.get("/volunteers/12/role-assignments/panel?edit_assignment_id=6")
+
+    assert response.status_code == 200
+    assert "Signert kontrakt" not in response.text
+    assert (
+        f'data-contract-label data-active-semester="{active_semester}" '
+        'data-active-label="Interngoder" data-inactive-label="Godkjent kontrakt">Interngoder<'
+    ) in response.text
+    assert (
+        f'data-contract-label data-active-semester="{active_semester}" '
+        'data-active-label="Interngoder" data-inactive-label="Godkjent kontrakt">Godkjent kontrakt<'
+    ) in response.text

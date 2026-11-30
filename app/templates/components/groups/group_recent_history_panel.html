@@ -39,9 +39,13 @@
           </label>
         </div>
 
+        {% set ui_locale = page_lang if page_lang is defined else 'nb' %}
+        {% set active_contract_label, inactive_contract_label = contract_signed_labels(ui_locale) %}
+        {% set active_semester = current_semester_code if current_semester_code is defined else get_current_semester_code() %}
+        {% set initial_semester = (default_assignment_year * 10 + default_assignment_term) if (default_assignment_year is defined and default_assignment_term is defined) else active_semester %}
         <label class="inline-flex items-center gap-3 text-sm text-stone-700">
           <input class="h-4 w-4 accent-kvarteret-red" name="contract_signed" type="checkbox" value="true">
-          Kontrakt signert
+          <span data-contract-label data-active-semester="{{ active_semester }}" data-active-label="{{ active_contract_label }}" data-inactive-label="{{ inactive_contract_label }}">{{ contract_signed_label(initial_semester, active_semester, locale=ui_locale) }}</span>
         </label>
       {% endcall %}
       {% else %}
@@ -68,7 +72,7 @@
           </div>
         </div>
         <div class="text-sm text-stone-700">{{ member.semester_label }}</div>
-        <div class="text-sm text-stone-700">{% if member.contract_signed %}Signert kontrakt{% else %}Ikke signert{% endif %}</div>
+        <div class="text-sm text-stone-700">{% if member.contract_signed %}{{ contract_signed_label(member.semester_code, locale=page_lang if page_lang is defined else 'nb') }}{% else %}Ikke signert{% endif %}</div>
         {% if can_manage_group %}
           <div class="flex md:justify-end">
             <form
