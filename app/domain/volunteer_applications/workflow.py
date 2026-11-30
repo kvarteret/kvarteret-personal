@@ -171,6 +171,7 @@ def _approval_context(
     return TransitionContext(
         actor_user_account_id=actor_user_account_id,
         has_complete_profile=detail.profile_complete,
+        missing_profile_fields=tuple(getattr(detail, "missing_profile_fields", ())),
     )
 
 

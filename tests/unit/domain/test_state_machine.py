@@ -78,6 +78,21 @@ def test_promote_requires_complete_profile():
         )
 
 
+def test_promote_error_names_missing_profile_fields():
+    with pytest.raises(
+        IllegalTransition,
+        match="full profile is complete\\. Missing: birth date, profile photo\\.",
+    ):
+        application_transition(
+            ApplicationState.TRIAL,
+            ApplicationAction.PROMOTE,
+            context=TransitionContext(
+                has_complete_profile=False,
+                missing_profile_fields=("birth_date", "photo"),
+            ),
+        )
+
+
 def test_promote_is_independent_of_friend_relationships():
     result = application_transition(
         ApplicationState.TRIAL,

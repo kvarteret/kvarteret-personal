@@ -434,3 +434,72 @@ async def test_access_code_remains_attached_to_issuing_trial(stack):
     )
     with pytest.raises(MobileCardInvalidAccessCodeError):
         await mobile.create_session("applicant@example.com", "123456")
+
+
+async def test_complete_linked_volunteer_profile_allows_promotion_without_overwriting(stack):
+    session, service, repo, _ = stack
+    detail = await service.create_public_prospect_registration(signup(first="fest"))
+    await service.mark_contacted(detail.registration_id)
+    trial = await service.start_trial(detail.registration_id)
+    assert trial.promoted_volunteer_id is not None
+    assert trial.owns_volunteer_profile is True
+    assert trial.submitted is False
+    assert trial.profile_complete is False
+    assert trial.missing_profile_fields == ("birth_date", "address", "postal_code", "photo")
+
+    # Complete the linked volunteer profile directly (without submitting /apply/{token}).
+    await session.execute(
+        update(volunteer_records)
+        .where(volunteer_records.c.id == trial.promoted_volunteer_id)
+        .values(
+            birth_date=date(2000, 5, 17),
+            street_address="Olav Kyrres gate 49",
+            postal_code="5015",
+            phone="+4741234567",
+        )
+    )
+    refreshed_without_photo = await repo.get_volunteer_application_detail(
+        detail.registration_id
+    )
+    assert refreshed_without_photo is not None
+    assert refreshed_without_photo.profile_complete is False
+    assert refreshed_without_photo.missing_profile_fields == ("photo",)
+    assert refreshed_without_photo.missing_profile_field_labels == ("profilbilde",)
+    with pytest.raises(Exception, match="Missing: profile photo"):
+        await service.approve_volunteer_application(
+            detail.registration_id, accepted_role_id=22
+        )
+
+    await session.execute(
+        insert(volunteer_photos).values(
+            volunteer_id=trial.promoted_volunteer_id,
+            sha1="linkedphoto",
+            filetype="jpg",
+        )
+    )
+    refreshed = await repo.get_volunteer_application_detail(detail.registration_id)
+    assert refreshed is not None
+    assert refreshed.linked_profile_complete is True
+    assert refreshed.profile_complete is True
+    assert refreshed.missing_profile_fields == ()
+
+    volunteer_id = await service.approve_volunteer_application(
+        detail.registration_id, accepted_role_id=22
+    )
+    assert volunteer_id == trial.promoted_volunteer_id
+    person = (
+        (
+            await session.execute(
+                select(volunteer_records).where(volunteer_records.c.id == volunteer_id)
+            )
+        )
+        .mappings()
+        .one()
+    )
+    # Approving must preserve the linked profile instead of overwriting with empty submission fields.
+    assert person["birth_date"] == date(2000, 5, 17)
+    assert person["street_address"] == "Olav Kyrres gate 49"
+    assert person["postal_code"] == "5015"
+    final_detail = await repo.get_volunteer_application_detail(detail.registration_id)
+    assert final_detail is not None
+    assert final_detail.status == "volunteer"

@@ -654,12 +654,14 @@ def test_incomplete_profile_disables_promotion_control() -> None:
     app.dependency_overrides[get_email_outbox_service] = lambda: FakeEmailOutboxService()
     client = TestClient(app)
 
-    response = client.get("/volunteer-applications/7")
+    response = client.get("/volunteer-applications/7?promote=1")
 
     assert response.status_code == 200
     button = response.text.split("Oppgrader til frivillig", 1)[0].rsplit("<button", 1)[1]
     assert "disabled" in button
     assert "Profilen må fullføres før personen kan oppgraderes" in response.text
+    assert "Mangler: profilbilde." in response.text
+    assert "data-open-promotion" not in response.text
 
 
 def test_promoted_application_uses_profile_badge_for_active_status() -> None:

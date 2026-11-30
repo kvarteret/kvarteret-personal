@@ -64,6 +64,10 @@ Tabeller i `query` (PostgreSQL, kun SELECT/WITH, maks 100 rader):
 - applications(id, email, source, status, initial_group_id, first_choice_group_id, second_choice_group_id, first_choice_label, second_choice_label, trial_shift_attended, trial_started_at, trial_ends_at, full_profile_submitted_at, promoted_volunteer_id, promoted_at, created_at)  -- søknader. status: new, contacted, trial, volunteer, not_volunteer. Prøveperiode utløpt = status 'trial' og trial_ends_at < now().
 - application_submissions(id, application_id, first_name, last_name, email, gender, birth_date, street_address, postal_code, phone, studiested, bakgrunn, created_at)
 - volunteer_counts(metric, semester, scope_key, group_id, volunteer_count, is_suppressed)  -- ferdig aggregert gruppestatistikk; null = skjult (<5)
+Regler for søknader:
+- Oppgradering til frivillig (POST /volunteer-applications/<id>/approval) krever status='trial' og fullført profil: etternavn, telefon, fødselsdato, adresse, 4-sifret postnummer og profilbilde (enten via innsendt /apply/<token>-skjema eller på koblet frivilligprofil). get_volunteer returnerer has_photo, missing_profile_fields og hver koblet søknads profile_complete/missing_profile_fields.
+- Utløpt prøveperiode og trial_shift_attended blokkerer IKKE oppgradering til frivillig.
+- Start prøvetid (POST /volunteer-applications/<id>/trial) fungerer kun fra status='contacted' (ikke fra 'trial').
 Aktiv frivillig = role_assignments i inneværende semester med contract_signed, eller i gyldig prøveperiode; bruk get_volunteer_stats for det offisielle tallet.
 Navnesøk i `query`: ILIKE '%tekst%' på fornavn, etternavn eller e-post; prøv delstrenger. Verktøyet search_volunteers tåler stavefeil (fuzzy) og bør brukes først for navn."""
 

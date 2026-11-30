@@ -14,6 +14,7 @@ from app.shared.phone_numbers import (
     normalize_phone_number,
     normalize_required_phone_number,
 )
+from app.shared.profile_completeness import missing_profile_field_labels
 from app.shared.semester import get_current_semester_code
 from app.infrastructure.storage.protocols import StorageProtocol
 from app.domain.volunteer_applications.side_effects import (
@@ -604,7 +605,7 @@ class VolunteerApplicationsService(VolunteerApplicationsQueries):
             )
         if not detail.profile_complete:
             raise VolunteerApplicationConflictError(
-                "The applicant must complete the full profile before promotion."
+                _incomplete_profile_error_message(detail)
             )
         try:
             return await self.workflow.restore_volunteer(
@@ -781,7 +782,7 @@ class VolunteerApplicationsService(VolunteerApplicationsQueries):
             )
         if not detail.profile_complete:
             raise VolunteerApplicationConflictError(
-                "The applicant must complete the full profile before promotion."
+                _incomplete_profile_error_message(detail)
             )
         resolved_group_id = (
             accepted_group_id or detail.initial_group_id or detail.first_choice_group_id
@@ -834,7 +835,10 @@ class VolunteerApplicationsService(VolunteerApplicationsQueries):
             detail.promoted_volunteer_id
             or await repository.find_volunteer_id_by_email(detail.email)
         )
-        if linked_id is not None and not detail.owns_volunteer_profile:
+        if linked_id is not None and (
+            not detail.owns_volunteer_profile
+            or (detail.linked_profile_complete and not detail.submitted)
+        ):
             volunteer_id, _ = await self.volunteer_creator.add_application_assignment(
                 volunteer_id=linked_id,
                 group_id=resolved_group_id,
@@ -995,6 +999,15 @@ class VolunteerApplicationsService(VolunteerApplicationsQueries):
                 "Supabase credentials are required for storage integration."
             )
         return self.storage_service
+
+
+def _incomplete_profile_error_message(detail: VolunteerApplicationDetail) -> str:
+    labels = missing_profile_field_labels(
+        tuple(getattr(detail, "missing_profile_fields", ())),
+        locale="en",
+    )
+    suffix = f" Missing: {', '.join(labels)}." if labels else ""
+    return f"The applicant must complete the full profile before promotion.{suffix}"
 
 
 def _split_full_name(full_name: str) -> tuple[str | None, str]:
