@@ -1,0 +1,351 @@
+"""A leader's changes to a week: placing and moving people, publishing, copying a week, and places
+and cancelled shifts.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+
+from app.domain.qualifications.tables import PlaceKind
+from app.domain.shifts.errors import (
+    InvalidInputError,
+    NotFoundError,
+    NotPermittedError,
+    OverlappingShiftError,
+    PlaceTakenError,
+    WeekChangedError,
+    WeekPublishedError,
+    WeekStartedError,
+)
+from app.domain.shifts.facts import (
+    Facts,
+    oslo_day,
+    span_of,
+)
+from app.domain.shifts.models import (
+    Actor,
+    CheckResult,
+    PlacementResult,
+    Week,
+    WeekStatus,
+)
+from app.domain.shifts.rules import (
+    TimeSpan,
+    check_place_count,
+    check_placement,
+    partial_span,
+    week_bounds,
+    week_start,
+)
+from app.domain.shifts.tables import WeekState, WishAnswer
+from app.domain.shifts.service_base import _check_open, _week_of
+from app.domain.shifts.service_board import BoardMixin
+
+
+class WeekPlanningMixin(BoardMixin):
+    async def list_week_states(
+        self, group_id: int, first: date, last: date, actor: Actor
+    ) -> list[WeekStatus]:
+        """The weeks from ``first`` to ``last`` for the strip at the top of the board."""
+        await self._require_leader(actor, group_id)
+        first, last = week_start(first), week_start(last)
+        if (last - first).days > 7 * 26:
+            raise InvalidInputError("last", "at most 26 weeks at a time")
+        rows = {r["week_start"]: r for r in await self.repository.week_rows(group_id, first, last)}
+        result = []
+        monday = first
+        while monday <= last:
+            row = rows.get(monday) or {}
+            result.append(
+                WeekStatus(
+                    monday,
+                    WeekState(row.get("state") or WeekState.DRAFT),
+                    row.get("changed_after_publish_at") is not None,
+                )
+            )
+            monday += timedelta(days=7)
+        return result
+
+    async def check_placement(self, place_id: int, volunteer_id: int, actor: Actor) -> CheckResult:
+        _place, shift = await self._shift_of_place(place_id)
+        by_leader = await self._leads(actor, shift["group_id"])
+        if not by_leader:
+            self._require_self(actor, volunteer_id)
+        facts = await self._facts(shift, volunteer_id)
+        check = check_placement(
+            facts.placement_facts(
+                place_id=place_id, volunteer_id=volunteer_id, by_leader=by_leader, now=self._clock()
+            ),
+            override=by_leader,
+        )
+        return CheckResult(check.refusals, check.warnings)
+
+    # Placing
+
+    async def place_volunteer(
+        self,
+        place_id: int,
+        volunteer_id: int,
+        actor: Actor,
+        *,
+        override: bool = False,
+        expected_version: int | None = None,
+    ) -> PlacementResult:
+        _place, shift = await self._shift_of_place(place_id, lock=True)
+        await self._require_enabled(shift["group_id"])
+        by_leader = await self._leads(actor, shift["group_id"])
+        if not by_leader:
+            self._require_self(actor, volunteer_id)
+            if shift["group_id"] not in await self._own_groups(
+                volunteer_id, oslo_day(shift["starts_at"])
+            ):
+                raise NotPermittedError("The shift is not in the volunteer's group.")
+        if await self.repository.volunteer(volunteer_id) is None:
+            raise NotFoundError("Volunteer", volunteer_id)
+        facts = await self._facts(shift, volunteer_id)
+        placement_facts = facts.placement_facts(
+            place_id=place_id, volunteer_id=volunteer_id, by_leader=by_leader, now=self._clock()
+        )
+        check = check_placement(placement_facts, override=override and by_leader)
+        if check.refusals:
+            raise check.refusals[0]
+        await self._touch_week(
+            shift, actor, by_leader=by_leader, expected_version=expected_version
+        )
+        # An absent holder stays responsible until someone takes the place, and is then removed.
+        await self.repository.delete_placements(
+            [
+                p["id"]
+                for p in facts.placements
+                if p["place_id"] == place_id
+                and p["absent"]
+                and span_of(shift, p).overlaps(placement_facts.span)
+            ]
+        )
+        placement_id = await self.repository.insert_placement(
+            place_id, volunteer_id, actor.auth_user_id
+        )
+        if not by_leader:
+            # Taking the place yourself replaces an earlier "cannot".
+            await self.repository.set_wish(volunteer_id, shift["id"], WishAnswer.WANT.value)
+        return await self._result(placement_id, check.warnings)
+
+    async def remove_placement(
+        self, placement_id: int, actor: Actor, *, expected_version: int | None = None
+    ) -> None:
+        _placement, shift = await self._placement_and_shift(placement_id, lock=True)
+        await self._require_leader(actor, shift["group_id"])
+        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        await self.repository.delete_placements([placement_id])
+
+    async def move_placement(
+        self,
+        placement_id: int,
+        target_place_id: int,
+        actor: Actor,
+        *,
+        exchange: bool = False,
+        expected_version: int | None = None,
+    ) -> PlacementResult:
+        placement, shift = await self._placement_and_shift(placement_id, lock=True)
+        await self._require_leader(actor, shift["group_id"])
+        _target, target_shift = await self._shift_of_place(target_place_id, lock=True)
+        await self._require_leader(actor, target_shift["group_id"])
+        facts = await Facts.load(
+            self.repository,
+            [shift] if shift["id"] == target_shift["id"] else [shift, target_shift],
+            {placement["volunteer_id"]},
+        )
+        now = self._clock()
+        others = [
+            p for p in facts.placements if p["place_id"] == target_place_id and not p["absent"]
+        ]
+        swap = others[0] if exchange and len(others) == 1 else None
+        ignore = {placement_id} | ({swap["id"]} if swap else set())
+        check = check_placement(
+            facts.placement_facts(
+                place_id=target_place_id,
+                volunteer_id=placement["volunteer_id"],
+                by_leader=True,
+                now=now,
+                ignore=ignore,
+            )
+        )
+        if check.refusals:
+            raise check.refusals[0]
+        if swap is not None:
+            back = check_placement(
+                facts.placement_facts(
+                    place_id=placement["place_id"],
+                    volunteer_id=swap["volunteer_id"],
+                    by_leader=True,
+                    now=now,
+                    ignore=ignore,
+                )
+            )
+            if back.refusals:
+                raise back.refusals[0]
+        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        if _week_of(target_shift) != _week_of(shift):
+            await self._touch_week(target_shift, actor, by_leader=True)
+        if swap is not None:
+            await self.repository.update_placement(
+                swap["id"], place_id=placement["place_id"], arrives_at=None, leaves_at=None
+            )
+        # Partial times belong to the old place's shift, so they are cleared.
+        await self.repository.update_placement(
+            placement_id, place_id=target_place_id, arrives_at=None, leaves_at=None
+        )
+        return await self._result(placement_id, check.warnings)
+
+    async def set_placement_times(
+        self,
+        placement_id: int,
+        arrives_at: datetime | None,
+        leaves_at: datetime | None,
+        actor: Actor,
+        *,
+        expected_version: int | None = None,
+    ) -> PlacementResult:
+        placement, shift = await self._placement_and_shift(placement_id, lock=True)
+        await self._require_leader(actor, shift["group_id"])
+        span = partial_span(
+            TimeSpan(shift["id"], shift["starts_at"], shift["ends_at"]), arrives_at, leaves_at
+        )
+        facts = await self._facts(shift, placement["volunteer_id"])
+        check = check_placement(
+            facts.placement_facts(
+                place_id=placement["place_id"],
+                volunteer_id=placement["volunteer_id"],
+                by_leader=True,
+                now=self._clock(),
+                span=span,
+                ignore={placement_id},
+            ),
+            override=True,
+        )
+        # Only the time rules can refuse here; the person is already placed.
+        time_refusals = [
+            r for r in check.refusals if isinstance(r, PlaceTakenError | OverlappingShiftError)
+        ]
+        if time_refusals:
+            raise time_refusals[0]
+        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        await self.repository.update_placement(
+            placement_id, arrives_at=arrives_at, leaves_at=leaves_at
+        )
+        return await self._result(placement_id, check.warnings)
+
+    async def publish_week(
+        self, group_id: int, week: date, actor: Actor, *, expected_version: int | None = None
+    ) -> WeekState:
+        await self._require_leader(actor, group_id)
+        await self._require_enabled(group_id)
+        await self._set_state(group_id, week_start(week), WeekState.PUBLISHED, expected_version)
+        return WeekState.PUBLISHED
+
+    async def unpublish_week(
+        self, group_id: int, week: date, actor: Actor, *, expected_version: int | None = None
+    ) -> WeekState:
+        await self._require_leader(actor, group_id)
+        monday = week_start(week)
+        if oslo_day(self._clock()) >= monday:
+            raise WeekStartedError()
+        await self._set_state(group_id, monday, WeekState.DRAFT, expected_version)
+        return WeekState.DRAFT
+
+    async def _set_state(
+        self, group_id: int, monday: date, state: WeekState, expected_version: int | None
+    ) -> None:
+        row = await self.repository.lock_week(group_id, monday)
+        if expected_version is not None and row["version"] != expected_version:
+            raise WeekChangedError(row["version"])
+        await self.repository.set_week_state(group_id, monday, state.value)
+        await self.repository.bump_week(group_id, monday, None)
+
+    async def copy_week(self, group_id: int, from_week: date, to_week: date, actor: Actor) -> Week:
+        """Copies who works where from one week to the matching shifts of another draft week.
+
+        Shifts match when they come from the same template on the same weekday. A placement is
+        copied only when the place is free and the rules allow it; the rest stay free.
+        """
+        await self._require_leader(actor, group_id)
+        await self._require_enabled(group_id)
+        source, target = week_start(from_week), week_start(to_week)
+        week_row = await self.repository.lock_week(group_id, target)
+        if week_row["state"] == WeekState.PUBLISHED:
+            raise WeekPublishedError()
+        source_shifts = await self.repository.shifts_between({group_id}, *week_bounds(source))
+        target_shifts = await self.repository.shifts_between({group_id}, *week_bounds(target))
+        source_facts = await Facts.load(self.repository, source_shifts, set())
+        by_key = {
+            (s["template_id"], oslo_day(s["starts_at"]).weekday()): s
+            for s in target_shifts
+            if s["template_id"] is not None and not s["cancelled"]
+        }
+        copies = []
+        for shift in source_shifts:
+            match = by_key.get((shift["template_id"], oslo_day(shift["starts_at"]).weekday()))
+            if match is None:
+                continue
+            target_places = [p for p in await self.repository.places([match["id"]])]
+            for p in source_facts.placements:
+                if p["shift_id"] != shift["id"] or p["absent"]:
+                    continue
+                kind = source_facts.places[p["place_id"]]["place_kind"]
+                position = source_facts.places[p["place_id"]]["position"]
+                same = [t for t in target_places if t["place_kind"] == kind]
+                same.sort(key=lambda t: (t["position"] != position, t["position"]))
+                if same:
+                    copies.append((match, same[0]["id"], p["volunteer_id"]))
+        now = self._clock()
+        for shift, place_id, volunteer_id in copies:
+            facts = await self._facts(shift, volunteer_id)
+            check = check_placement(
+                facts.placement_facts(
+                    place_id=place_id, volunteer_id=volunteer_id, by_leader=True, now=now
+                )
+            )
+            if not check.refusals:
+                await self.repository.insert_placement(place_id, volunteer_id, actor.auth_user_id)
+        await self.repository.bump_week(group_id, target, actor.auth_user_id)
+        return await self.get_week(group_id, target, actor)
+
+    async def add_place(
+        self,
+        shift_id: int,
+        place_kind: PlaceKind,
+        actor: Actor,
+        *,
+        expected_version: int | None = None,
+    ) -> int:
+        shift = await self.repository.shift(shift_id, lock=True)
+        if shift is None:
+            raise NotFoundError("Shift", shift_id)
+        await self._require_leader(actor, shift["group_id"])
+        _check_open(shift)
+        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        return await self.repository.add_place(shift_id, PlaceKind(place_kind).value)
+
+    async def remove_place(
+        self, place_id: int, actor: Actor, *, expected_version: int | None = None
+    ) -> None:
+        _place, shift = await self._shift_of_place(place_id, lock=True)
+        await self._require_leader(actor, shift["group_id"])
+        _check_open(shift)
+        facts = await self._facts(shift)
+        if any(p["place_id"] == place_id and not p["absent"] for p in facts.placements):
+            raise PlaceTakenError()
+        check_place_count(sum(1 for p in facts.places.values() if p["shift_id"] == shift["id"]) - 1)
+        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        await self.repository.delete_place(place_id)
+
+    async def cancel_shift(
+        self, shift_id: int, actor: Actor, *, expected_version: int | None = None
+    ) -> None:
+        shift = await self.repository.shift(shift_id, lock=True)
+        if shift is None:
+            raise NotFoundError("Shift", shift_id)
+        await self._require_leader(actor, shift["group_id"])
+        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        await self.repository.cancel_shift(shift_id)
