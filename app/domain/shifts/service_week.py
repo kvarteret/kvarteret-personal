@@ -10,7 +10,6 @@ from app.domain.qualifications.tables import PlaceKind
 from app.domain.shifts.errors import (
     InvalidInputError,
     NotFoundError,
-    NotPermittedError,
     OverlappingShiftError,
     PlaceTakenError,
     WeekChangedError,
@@ -71,6 +70,7 @@ class WeekPlanningMixin(BoardMixin):
         by_leader = await self._leads(actor, shift["group_id"])
         if not by_leader:
             self._require_self(actor, volunteer_id)
+            await self._require_own_group(volunteer_id, shift)
         facts = await self._facts(shift, volunteer_id)
         check = check_placement(
             facts.placement_facts(
@@ -96,10 +96,7 @@ class WeekPlanningMixin(BoardMixin):
         by_leader = await self._leads(actor, shift["group_id"])
         if not by_leader:
             self._require_self(actor, volunteer_id)
-            if shift["group_id"] not in await self._own_groups(
-                volunteer_id, oslo_day(shift["starts_at"])
-            ):
-                raise NotPermittedError("The shift is not in the volunteer's group.")
+            await self._require_own_group(volunteer_id, shift)
         if await self.repository.volunteer(volunteer_id) is None:
             raise NotFoundError("Volunteer", volunteer_id)
         facts = await self._facts(shift, volunteer_id)

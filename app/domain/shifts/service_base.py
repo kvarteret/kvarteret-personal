@@ -173,6 +173,13 @@ class ShiftsServiceBase:
         groups = await self._own_groups(volunteer_id, oslo_day(self._clock()))
         return sorted((GroupRef(g, tree[g][1]) for g in groups), key=lambda g: g.name.casefold())
 
+    async def _require_own_group(self, volunteer_id: int, shift: Row) -> None:
+        """Volunteers act only on shifts in their own groups; leaders may place anyone."""
+        if shift["group_id"] not in await self._own_groups(
+            volunteer_id, oslo_day(shift["starts_at"])
+        ):
+            raise NotPermittedError("The shift is not in the volunteer's group.")
+
     async def _result(self, placement_id: int, warnings: list[ShiftWarning]) -> PlacementResult:
         placement, shift = await self._placement_and_shift(placement_id)
         facts = await self._facts(shift)
