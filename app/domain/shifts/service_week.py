@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 
 from app.domain.qualifications.tables import PlaceKind
 from app.domain.shifts.errors import (
+    ConfirmationRequiredError,
     InvalidInputError,
     NotFoundError,
     OverlappingShiftError,
@@ -29,6 +30,7 @@ from app.domain.shifts.models import (
     WeekStatus,
 )
 from app.domain.shifts.rules import (
+    CONFIRMABLE,
     TimeSpan,
     check_place_count,
     check_placement,
@@ -105,7 +107,11 @@ class WeekPlanningMixin(BoardMixin):
         )
         check = check_placement(placement_facts, override=override and by_leader)
         if check.refusals:
-            raise check.refusals[0]
+            # A leader sees every reason a leader may confirm, and confirms with ``override``.
+            if by_leader and check.only_confirmable():
+                raise ConfirmationRequiredError(check.refusals)
+            fixed = [r for r in check.refusals if not isinstance(r, CONFIRMABLE)]
+            raise (fixed if by_leader and fixed else check.refusals)[0]
         await self._touch_week(
             shift, actor, by_leader=by_leader, expected_version=expected_version
         )
