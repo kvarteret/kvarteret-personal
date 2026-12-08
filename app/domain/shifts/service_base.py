@@ -14,7 +14,9 @@ from app.domain.shifts.errors import (
     GroupNotEnabledError,
     NotFoundError,
     NotPermittedError,
+    OverlappingShiftError,
     ShiftCancelledError,
+    ShiftsError,
     ShiftWarning,
     WeekChangedError,
 )
@@ -218,6 +220,24 @@ class ShiftsServiceBase:
             if place["shift_id"] == shift["id"]
         }
         return any(facts.qualification(volunteer_id, shift, kind) is not None for kind in kinds)
+
+    async def _mark_unpublished(
+        self, refusals: list[ShiftsError], seen: dict[int, bool] | None = None
+    ) -> None:
+        """For a volunteer: marks an overlap with one of their shifts in a draft week, which they
+        do not see in their own list."""
+        seen = {} if seen is None else seen
+        for refusal in refusals:
+            if not isinstance(refusal, OverlappingShiftError):
+                continue
+            if refusal.shift_id not in seen:
+                shift = await self.repository.shift(refusal.shift_id)
+                key = (
+                    (shift["group_id"], week_start(oslo_day(shift["starts_at"]))) if shift else None
+                )
+                states = await self.repository.week_states({key}) if key else {}
+                seen[refusal.shift_id] = key is not None and states.get(key) != WeekState.PUBLISHED
+            refusal.unpublished = seen[refusal.shift_id]
 
     async def _require_own_group(self, volunteer_id: int, shift: Row) -> None:
         """Volunteers act only on shifts in their own groups; leaders may place anyone."""

@@ -65,6 +65,7 @@ class VolunteerMixin(ShiftsServiceBase):
         ]
         facts = await Facts.load(self.repository, shift_rows, {volunteer_id})
         asked = await self._asked_for(volunteer_id, shift_rows)
+        draft_shifts: dict[int, bool] = {}
         free = []
         for shift in shift_rows:
             if facts.week_state(shift) is not WeekState.PUBLISHED:
@@ -91,6 +92,7 @@ class VolunteerMixin(ShiftsServiceBase):
                         place_id=place_ids[0], volunteer_id=volunteer_id, by_leader=False, now=now
                     )
                 )
+                await self._mark_unpublished(check.refusals, draft_shifts)
                 free.append(
                     FreePlace(
                         place_ids[0],
