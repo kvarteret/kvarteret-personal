@@ -80,6 +80,8 @@ class WeekPlanningMixin(BoardMixin):
             ),
             override=by_leader,
         )
+        if not by_leader:
+            await self._mark_unpublished(check.refusals)
         return CheckResult(check.refusals, check.warnings)
 
     # Placing
@@ -111,6 +113,8 @@ class WeekPlanningMixin(BoardMixin):
             if by_leader and check.only_confirmable():
                 raise ConfirmationRequiredError(check.refusals)
             fixed = [r for r in check.refusals if not isinstance(r, CONFIRMABLE)]
+            if not by_leader:
+                await self._mark_unpublished(check.refusals)
             raise (fixed if by_leader and fixed else check.refusals)[0]
         version = await self._touch_week(
             shift, actor, by_leader=by_leader, expected_version=expected_version
