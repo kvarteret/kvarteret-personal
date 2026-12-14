@@ -5125,7 +5125,7 @@
     },
     "/api/v1/mobile-card/shifts/free-places": {
       "get": {
-        "description": "Places nobody holds in published weeks of the volunteer's groups, from ``first`` (default\ntoday) to ``last`` (default two weeks on), at most 62 days. One row per shift and place\nkind, with how many are free and whether the volunteer may take one.",
+        "description": "Places nobody holds in published weeks of the volunteer's groups, from ``first`` (default\ntoday) to ``last`` (default: no end, since only published weeks have free places). One row\nper shift and place kind, with how many are free and whether the volunteer may take one.",
         "operationId": "listFreeShiftPlaces",
         "parameters": [
           {

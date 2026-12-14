@@ -143,7 +143,7 @@ def test_groups_are_the_volunteers_own(api):
     api.service.get_volunteer_access.assert_awaited_once_with(VOLUNTEER, ME)
 
 
-def test_free_places_default_to_two_weeks_and_refuse_long_ranges(api):
+def test_free_places_have_no_end_unless_asked_and_refuse_a_backwards_range(api):
     api.service.list_free_places.return_value = [
         FreePlace(31, PlaceKind.SKJENKER, 21, 2, "Kveldsskift", "Stjernesalen", STARTS, ENDS,
                   free=3, action="take"),
@@ -158,14 +158,23 @@ def test_free_places_default_to_two_weeks_and_refuse_long_ranges(api):
     assert (skjenker["action"], skjenker["requested"]) == ("take", False)
     assert (skiftleder["action"], skiftleder["requested"]) == ("request", True)
     api.service.list_free_places.assert_awaited_once_with(
-        VOLUNTEER, date(2027, 1, 11), date(2027, 1, 24), ME
+        VOLUNTEER, date(2027, 1, 11), None, ME
     )
-    too_long = api.client.get(
-        f"{BASE}/free-places", params={"first": "2027-01-01", "last": "2027-03-31"}
+    # A long range is fine: only published weeks have free places.
+    api.service.list_free_places.reset_mock()
+    long = api.client.get(
+        f"{BASE}/free-places", params={"first": "2027-01-01", "last": "2027-06-30"}
     )
-    assert too_long.status_code == 422
-    assert too_long.json()["code"] == "invalid_input"
-    assert too_long.json()["data"]["field"] == "last"
+    assert long.status_code == 200
+    api.service.list_free_places.assert_awaited_once_with(
+        VOLUNTEER, date(2027, 1, 1), date(2027, 6, 30), ME
+    )
+    backwards = api.client.get(
+        f"{BASE}/free-places", params={"first": "2027-01-11", "last": "2027-01-10"}
+    )
+    assert backwards.status_code == 422
+    assert backwards.json()["code"] == "invalid_input"
+    assert backwards.json()["data"]["field"] == "last"
 
 
 def test_own_placements_show_partial_times_and_absence(api):
