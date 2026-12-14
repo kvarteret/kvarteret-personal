@@ -31,6 +31,16 @@ def semester_of(day: date) -> int:
     return get_current_semester_code(datetime.combine(day, time(12), tzinfo=OSLO))
 
 
+def verv_semesters(day: date, today: date | None) -> set[int]:
+    """The semesters whose verv count for ``day``. Planning ahead across a semester change (in
+    December for January, in June for August), a verv in today's semester counts too: next
+    semester's verv are often registered only when it starts."""
+    semesters = {semester_of(day)}
+    if today is not None and day > today:
+        semesters.add(semester_of(today))
+    return semesters
+
+
 def oslo_day(moment: datetime) -> date:
     return moment.astimezone(OSLO).date()
 
@@ -109,10 +119,12 @@ class Facts:
     nearby: list[Row]
     # volunteer -> their applications on trial (read from the applications module)
     trials: dict[int, list[Row]]
+    # The day the facts were loaded on, for which verv count (see ``verv_semesters``).
+    today: date | None = None
 
     @classmethod
     async def load(
-        cls, repo: ShiftsRepository, shift_rows: list[Row], volunteer_ids: set[int]
+        cls, repo: ShiftsRepository, shift_rows: list[Row], volunteer_ids: set[int], *, today: date
     ) -> Facts:
         tree = await repo.group_tree()
         shift_map = {row["id"]: row for row in shift_rows}
@@ -132,8 +144,11 @@ class Facts:
             pool_groups[group_id] = descendants(root, tree)
 
         semesters = {semester_of(oslo_day(row["starts_at"])) for row in shift_rows}
+        verv_terms = set().union(
+            *(verv_semesters(oslo_day(row["starts_at"]), today) for row in shift_rows)
+        )
         memberships: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
-        for row in await repo.memberships(volunteer_ids, semesters):
+        for row in await repo.memberships(volunteer_ids, verv_terms):
             memberships[row["volunteer_id"]][row["semester"]].add(row["group_id"])
 
         chains = {g: set(ancestors(g, tree)) for g in group_ids}
@@ -192,6 +207,7 @@ class Facts:
             weeks_off=weeks_off,
             nearby=nearby,
             trials=trials,
+            today=today,
         )
 
     def week_state(self, shift: Row) -> WeekState:
@@ -199,8 +215,13 @@ class Facts:
         return WeekState(self.week_states.get((shift["group_id"], monday), WeekState.DRAFT))
 
     def in_pool(self, volunteer_id: int, shift: Row) -> bool:
-        semester = semester_of(oslo_day(shift["starts_at"]))
-        groups = self.memberships.get(volunteer_id, {}).get(semester, set())
+        by_semester = self.memberships.get(volunteer_id, {})
+        groups = set().union(
+            *(
+                by_semester.get(s, set())
+                for s in verv_semesters(oslo_day(shift["starts_at"]), self.today)
+            )
+        )
         return bool(groups & self.pool_groups[shift["group_id"]])
 
     def trial(self, volunteer_id: int, shift: Row) -> Row | None:

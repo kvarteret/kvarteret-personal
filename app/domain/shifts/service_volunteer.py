@@ -63,7 +63,7 @@ class VolunteerMixin(ShiftsServiceBase):
             for s in await self.repository.shifts_between(groups, starts, ends)
             if not s["cancelled"] and s["starts_at"] > now and first <= oslo_day(s["starts_at"]) <= last
         ]
-        facts = await Facts.load(self.repository, shift_rows, {volunteer_id})
+        facts = await Facts.load(self.repository, shift_rows, {volunteer_id}, today=oslo_day(self._clock()))
         asked = await self._asked_for(volunteer_id, shift_rows)
         draft_shifts: dict[int, bool] = {}
         free = []
@@ -189,7 +189,7 @@ class VolunteerMixin(ShiftsServiceBase):
             shift = await self.repository.shift(shift_id)
             if shift is not None:
                 shift_rows.append(shift)
-        facts = await Facts.load(self.repository, shift_rows, {volunteer_id})
+        facts = await Facts.load(self.repository, shift_rows, {volunteer_id}, today=oslo_day(self._clock()))
 
         def name(vid: int) -> str:
             return full_name(facts.volunteers.get(vid, {}))
@@ -241,7 +241,7 @@ class VolunteerMixin(ShiftsServiceBase):
             for s in await self.repository.shifts_between(groups, starts, ends)
             if not s["cancelled"] and first <= oslo_day(s["starts_at"]) <= last
         ]
-        facts = await Facts.load(self.repository, shift_rows, {volunteer_id})
+        facts = await Facts.load(self.repository, shift_rows, {volunteer_id}, today=oslo_day(self._clock()))
         now = self._clock()
         return [
             WishItem(
@@ -305,7 +305,7 @@ class VolunteerMixin(ShiftsServiceBase):
                 # Only asking (want) or taking it back (cannot); "can" is for draft weeks.
                 if not in_trial and WishAnswer(answer) is WishAnswer.CAN:
                     raise WeekPublishedError()
-                facts = await Facts.load(self.repository, [shift], {volunteer_id})
+                facts = await Facts.load(self.repository, [shift], {volunteer_id}, today=oslo_day(self._clock()))
                 if not self._may_ask(facts, volunteer_id, shift):
                     raise NotPermittedError("No qualification for any place on the shift.")
             elif shift["group_id"] not in await self._own_groups(volunteer_id, day):

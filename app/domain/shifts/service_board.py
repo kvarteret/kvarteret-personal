@@ -22,7 +22,7 @@ from app.domain.shifts.facts import (
     descendants,
     full_name,
     oslo_day,
-    semester_of,
+    verv_semesters,
     span_of,
 )
 from app.domain.shifts.models import (
@@ -166,12 +166,14 @@ class BoardMixin(ShiftsServiceBase):
         settings = await self.repository.settings(group_id) or {}
         pool_groups = descendants(settings.get("pool_group_id") or group_id, tree)
         members: dict[int, Row] = {}
-        for row in await self.repository.members(pool_groups, semester_of(monday)):
+        for row in await self.repository.members(
+            pool_groups, verv_semesters(monday, oslo_day(self._clock()))
+        ):
             # Their own group first, when they have a verv there.
             if row["id"] not in members or row["group_id"] == group_id:
                 members[row["id"]] = row
         shift_rows = await self.repository.shifts_between({group_id}, *week_bounds(monday))
-        facts = await Facts.load(self.repository, shift_rows, set(members))
+        facts = await Facts.load(self.repository, shift_rows, set(members), today=oslo_day(self._clock()))
         return shift_rows, members, facts
 
     async def _build_pool(

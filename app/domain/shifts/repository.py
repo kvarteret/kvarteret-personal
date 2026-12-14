@@ -160,15 +160,16 @@ class ShiftsRepository(SqlAlchemyRepository):
         )
         return await self.fetch_scalar(stmt)
 
-    async def member_group_ids(self, volunteer_id: int, semester: int) -> set[int]:
+    async def member_group_ids(self, volunteer_id: int, semesters: set[int]) -> set[int]:
         stmt = select(role_assignments.c.group_id).where(
             role_assignments.c.volunteer_id == volunteer_id,
-            role_assignments.c.semester == semester,
+            role_assignments.c.semester.in_(semesters),
         )
         return set(await self.fetch_scalars_all(stmt))
 
-    async def members(self, group_ids: set[int], semester: int) -> list[Row]:
-        """Volunteers with a verv this semester in one of ``group_ids``, one row per group."""
+    async def members(self, group_ids: set[int], semesters: set[int]) -> list[Row]:
+        """Volunteers with a verv in one of ``semesters`` in one of ``group_ids``, one row per
+        group."""
         if not group_ids:
             return []
         stmt = (
@@ -181,7 +182,7 @@ class ShiftsRepository(SqlAlchemyRepository):
             .join(role_assignments, role_assignments.c.volunteer_id == volunteer_records.c.id)
             .where(
                 role_assignments.c.group_id.in_(group_ids),
-                role_assignments.c.semester == semester,
+                role_assignments.c.semester.in_(semesters),
             )
             .distinct()
         )

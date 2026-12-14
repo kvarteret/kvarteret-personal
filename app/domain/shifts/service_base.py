@@ -26,6 +26,7 @@ from app.domain.shifts.facts import (
     descendants,
     oslo_day,
     semester_of,
+    verv_semesters,
 )
 from app.domain.shifts.models import (
     Actor,
@@ -87,11 +88,17 @@ class ShiftsServiceBase:
         if not settings or not settings["enabled"]:
             raise GroupNotEnabledError(group_id)
 
+    async def _verv_groups(self, volunteer_id: int, day: date) -> set[int]:
+        """The groups where the volunteer holds a verv that counts for ``day``."""
+        return await self.repository.member_group_ids(
+            volunteer_id, verv_semesters(day, oslo_day(self._clock()))
+        )
+
     async def _own_groups(self, volunteer_id: int, day: date) -> set[int]:
         """Enabled groups whose own members include the volunteer (their bar, not the wider
         pool), for what volunteers see and take themselves."""
         tree = await self._tree()
-        member_of = await self.repository.member_group_ids(volunteer_id, semester_of(day))
+        member_of = await self._verv_groups(volunteer_id, day)
         enabled = {row["group_id"] for row in await self.repository.enabled_settings()}
         return {g for g in enabled if descendants(g, tree) & member_of}
 
@@ -105,7 +112,7 @@ class ShiftsServiceBase:
         if managed is None:
             return True
         tree = await self._tree()
-        member_of = await self.repository.member_group_ids(volunteer_id, semester_of(day))
+        member_of = await self._verv_groups(volunteer_id, day)
         return any(set(ancestors(g, tree)) & managed for g in member_of)
 
     async def _shift_of_place(self, place_id: int, *, lock: bool = False) -> tuple[Row, Row]:
@@ -127,7 +134,7 @@ class ShiftsServiceBase:
         return placement, shift
 
     async def _facts(self, shift: Row, *volunteer_ids: int) -> Facts:
-        return await Facts.load(self.repository, [shift], set(volunteer_ids))
+        return await Facts.load(self.repository, [shift], set(volunteer_ids), today=oslo_day(self._clock()))
 
     def _coverage(self, facts: Facts, shift_id: int) -> list[ShiftWarning]:
         shift = facts.shifts[shift_id]
@@ -185,7 +192,7 @@ class ShiftsServiceBase:
         if volunteer_id is None:
             return set()
         return await self.repository.member_group_ids(
-            volunteer_id, semester_of(oslo_day(self._clock()))
+            volunteer_id, {semester_of(oslo_day(self._clock()))}
         )
 
     async def get_volunteer_access(self, volunteer_id: int, actor: Actor) -> list[GroupRef]:
@@ -202,7 +209,7 @@ class ShiftsServiceBase:
         if await self.repository.trials({volunteer_id}):
             return own
         tree = await self._tree()
-        member_of = await self.repository.member_group_ids(volunteer_id, semester_of(day))
+        member_of = await self._verv_groups(volunteer_id, day)
         pooled = {
             row["group_id"]
             for row in await self.repository.enabled_settings()
