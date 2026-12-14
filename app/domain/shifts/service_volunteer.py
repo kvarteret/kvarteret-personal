@@ -46,22 +46,25 @@ from app.domain.shifts.service_base import ShiftsServiceBase
 
 class VolunteerMixin(ShiftsServiceBase):
     async def list_free_places(
-        self, volunteer_id: int, first: date, last: date, actor: Actor
+        self, volunteer_id: int, first: date, last: date | None, actor: Actor
     ) -> list[FreePlace]:
-        """Free places in published weeks: in the volunteer's own bars, which they take or ask
-        for, and in other bars of their pool where they have a qualification, which they ask
-        for. Each row says which (``action``)."""
+        """Free places in published weeks from ``first`` to ``last`` (no end when ``None``): in
+        the volunteer's own bars, which they take or ask for, and in other bars of their pool
+        where they have a qualification, which they ask for. Each row says which (``action``)."""
         self._require_self(actor, volunteer_id)
         today = oslo_day(self._clock())
         own = await self._own_groups(volunteer_id, today)
         groups = await self._request_groups(volunteer_id, today)
         starts, _ = week_bounds(first)
-        _, ends = week_bounds(last)
+        ends = week_bounds(last)[1] if last is not None else None
         now = self._clock()
         shift_rows = [
             s
             for s in await self.repository.shifts_between(groups, starts, ends)
-            if not s["cancelled"] and s["starts_at"] > now and first <= oslo_day(s["starts_at"]) <= last
+            if not s["cancelled"]
+            and s["starts_at"] > now
+            and first <= oslo_day(s["starts_at"])
+            and (last is None or oslo_day(s["starts_at"]) <= last)
         ]
         facts = await Facts.load(self.repository, shift_rows, {volunteer_id}, today=oslo_day(self._clock()))
         asked = await self._asked_for(volunteer_id, shift_rows)

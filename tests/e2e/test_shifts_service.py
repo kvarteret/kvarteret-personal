@@ -584,3 +584,18 @@ async def test_planning_ahead_a_verv_this_semester_counts_for_the_next(session) 
     january = _service()
     assert await january.list_wishes(nora, date(2027, 1, 1), actor) == []
     assert nora not in {m.volunteer_id for m in await january.get_pool(STJERNESALEN, WEEK, ADMIN)}
+
+
+async def test_free_places_without_an_end_reach_every_published_week(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    spring = date(2027, 4, 12)
+    await service.generate_shifts(STJERNESALEN, spring, date(2027, 4, 18), ADMIN)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    await service.publish_week(STJERNESALEN, spring, ADMIN)
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    free = await service.list_free_places(KARI, WEEK, None, kari)
+
+    # The week of 18 January is not published, so it has no free places.
+    assert sorted({row.starts_at.date() for row in free}) == [FRIDAY, date(2027, 4, 16)]

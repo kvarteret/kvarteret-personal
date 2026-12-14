@@ -257,8 +257,9 @@ class ShiftsRepository(SqlAlchemyRepository):
         return await self.fetch_first_mapping(stmt)
 
     async def shifts_between(
-        self, group_ids: set[int], starts: datetime, ends: datetime
+        self, group_ids: set[int], starts: datetime, ends: datetime | None
     ) -> list[Row]:
+        """Shifts starting from ``starts`` and before ``ends`` (no end when ``None``)."""
         if not group_ids:
             return []
         stmt = (
@@ -267,7 +268,7 @@ class ShiftsRepository(SqlAlchemyRepository):
             .where(
                 shifts.c.group_id.in_(group_ids),
                 shifts.c.starts_at >= starts,
-                shifts.c.starts_at < ends,
+                *([shifts.c.starts_at < ends] if ends is not None else []),
             )
             .order_by(shifts.c.starts_at, shifts.c.id)
         )
