@@ -545,3 +545,42 @@ async def test_changing_a_published_week_is_marked_until_it_is_published_again(s
     ]
     await service.publish_week(STJERNESALEN, WEEK, ADMIN)
     assert (await service.get_week(STJERNESALEN, WEEK, ADMIN)).changed_after_publish_at is None
+
+
+async def test_planning_ahead_a_verv_this_semester_counts_for_the_next(session) -> None:
+    """In December the spring verv are often not registered yet: an autumn verv still counts for
+    January, until January comes."""
+    nora = 14
+    await session.execute(text("""
+        INSERT INTO public.volunteer_records (id, first_name, last_name, gender, birth_date, created_at)
+        VALUES (14, 'Nora', 'A', 'U', '2000-01-01', now())
+    """))
+    await session.execute(text("""
+        INSERT INTO public.role_assignments (volunteer_id, group_id, role_id, semester, contract_signed)
+        VALUES (14, 2, 1, 20262, true)
+    """))
+    await session.execute(text("""
+        INSERT INTO public.volunteer_qualifications (volunteer_id, group_id, place_kind, status)
+        VALUES (14, 1, 'skjenker', 'approved')
+    """))
+    await session.execute(text(
+        "INSERT INTO public.course_completions (volunteer_id, course_id, completed_semester) "
+        "VALUES (14, 1, 20262)"
+    ))
+    december = ShiftsService(
+        ShiftsRepository(), clock=lambda: datetime(2026, 12, 14, 12, 0, tzinfo=OSLO)
+    )
+    await _setup_stjernesalen(december)
+    places = await _places(december)
+    actor = Actor(auth_user_id=uuid4(), volunteer_id=nora)
+
+    wishes = await december.list_wishes(nora, date(2027, 1, 1), actor)
+    assert places["shift"] in {w.shift_id for w in wishes}
+    pool = await december.get_pool(STJERNESALEN, WEEK, ADMIN)
+    assert nora in {m.volunteer_id for m in pool}
+    checked = await december.check_placement(places["skjenker1"], nora, ADMIN)
+    assert checked.refusals == []
+
+    january = _service()
+    assert await january.list_wishes(nora, date(2027, 1, 1), actor) == []
+    assert nora not in {m.volunteer_id for m in await january.get_pool(STJERNESALEN, WEEK, ADMIN)}
