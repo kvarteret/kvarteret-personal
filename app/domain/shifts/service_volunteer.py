@@ -296,6 +296,7 @@ class VolunteerMixin(ShiftsServiceBase):
         """Refuses when someone has the place now, or the volunteer is on another shift at the
         same time. Nothing else is checked: they already had the place."""
         volunteer_id = placement["volunteer_id"]
+        await self.repository.lock_volunteers({volunteer_id})
         facts = await self._facts(shift, volunteer_id)
         check = check_placement(
             facts.placement_facts(

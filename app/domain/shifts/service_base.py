@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime, time
 
 from app.domain.qualifications.tables import PlaceKind
@@ -48,7 +48,13 @@ from app.domain.shifts.tables import WeekState, WishAnswer
 
 
 class ShiftsServiceBase:
-    """Access checks and lookups shared by the parts of the shifts service."""
+    """Access checks and lookups shared by the parts of the shifts service.
+
+    A change locks in this order, so that two changes never wait for each other: the shifts by
+    id, then the volunteers by id (``lock_volunteers``), then the weeks. The facts are read after
+    the volunteers are locked, so the rules see what the change before it did.
+    """
+
     def __init__(
         self, repository: ShiftsRepository, clock: Callable[[], datetime] | None = None
     ) -> None:
@@ -135,6 +141,15 @@ class ShiftsServiceBase:
         if shift is None:
             raise NotFoundError("Placement", placement_id)
         return placement, shift
+
+    async def _lock_shifts(self, shift_ids: Iterable[int]) -> dict[int, Row]:
+        rows = {}
+        for shift_id in sorted(set(shift_ids)):
+            row = await self.repository.shift(shift_id, lock=True)
+            if row is None:
+                raise NotFoundError("Shift", shift_id)
+            rows[shift_id] = row
+        return rows
 
     async def _facts(self, shift: Row, *volunteer_ids: int) -> Facts:
         return await Facts.load(self.repository, [shift], set(volunteer_ids), today=self._today())
