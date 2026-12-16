@@ -426,7 +426,10 @@ class ShiftsRepository(SqlAlchemyRepository):
             )
         )
 
-    async def week_states(self, group_week_pairs: set[tuple[int, date]]) -> dict[tuple[int, date], str]:
+    async def weeks_of(
+        self, group_week_pairs: set[tuple[int, date]]
+    ) -> dict[tuple[int, date], Row]:
+        """The rows of these (group, week) pairs. A week without a row is a draft."""
         if not group_week_pairs:
             return {}
         conditions = [
@@ -434,7 +437,12 @@ class ShiftsRepository(SqlAlchemyRepository):
             for group_id, week in group_week_pairs
         ]
         rows = await self.fetch_all_mappings(select(shift_weeks).where(or_(*conditions)))
-        return {(row["group_id"], row["week_start"]): row["state"] for row in rows}
+        return {(row["group_id"], row["week_start"]): row for row in rows}
+
+    async def week_states(
+        self, group_week_pairs: set[tuple[int, date]]
+    ) -> dict[tuple[int, date], str]:
+        return {pair: row["state"] for pair, row in (await self.weeks_of(group_week_pairs)).items()}
 
     async def week_row(self, group_id: int, week_start: date) -> Row | None:
         return await self.fetch_first_mapping(
@@ -512,16 +520,18 @@ class ShiftsRepository(SqlAlchemyRepository):
             )
         )
 
-    async def requests(self, shift_ids: list[int], since: datetime) -> list[Row]:
-        """Who answered "want" for these shifts after ``since``: asking for the shift once the
-        week is published."""
-        if not shift_ids:
+    async def requests(self, shifts_since: list[tuple[list[int], datetime]]) -> list[Row]:
+        """Who answered "want" for the shifts of each pair after its time: asking for the shift
+        once the week is published."""
+        if not shifts_since:
             return []
         w = shift_wishes
+        conditions = [
+            and_(w.c.shift_id.in_(shift_ids), w.c.updated_at >= since)
+            for shift_ids, since in shifts_since
+        ]
         return await self.fetch_all_mappings(
-            select(w.c.shift_id, w.c.volunteer_id).where(
-                w.c.shift_id.in_(shift_ids), w.c.answer == "want", w.c.updated_at >= since
-            )
+            select(w.c.shift_id, w.c.volunteer_id).where(w.c.answer == "want", or_(*conditions))
         )
 
     async def weekday_wishes(self, volunteer_ids: set[int], semesters: set[int]) -> list[Row]:

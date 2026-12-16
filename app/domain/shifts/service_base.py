@@ -55,6 +55,9 @@ class ShiftsServiceBase:
         self.repository = repository
         self._clock = clock or (lambda: datetime.now(UTC))
 
+    def _today(self) -> date:
+        return oslo_day(self._clock())
+
     # Access
 
     async def _tree(self) -> dict[int, tuple[int | None, str]]:
@@ -91,7 +94,7 @@ class ShiftsServiceBase:
     async def _verv_groups(self, volunteer_id: int, day: date) -> set[int]:
         """The groups where the volunteer holds a verv that counts for ``day``."""
         return await self.repository.member_group_ids(
-            volunteer_id, verv_semesters(day, oslo_day(self._clock()))
+            volunteer_id, verv_semesters(day, self._today())
         )
 
     async def _own_groups(self, volunteer_id: int, day: date) -> set[int]:
@@ -134,7 +137,7 @@ class ShiftsServiceBase:
         return placement, shift
 
     async def _facts(self, shift: Row, *volunteer_ids: int) -> Facts:
-        return await Facts.load(self.repository, [shift], set(volunteer_ids), today=oslo_day(self._clock()))
+        return await Facts.load(self.repository, [shift], set(volunteer_ids), today=self._today())
 
     def _coverage(self, facts: Facts, shift_id: int) -> list[ShiftWarning]:
         shift = facts.shifts[shift_id]
@@ -192,13 +195,13 @@ class ShiftsServiceBase:
         if volunteer_id is None:
             return set()
         return await self.repository.member_group_ids(
-            volunteer_id, {semester_of(oslo_day(self._clock()))}
+            volunteer_id, {semester_of(self._today())}
         )
 
     async def get_volunteer_access(self, volunteer_id: int, actor: Actor) -> list[GroupRef]:
         self._require_self(actor, volunteer_id)
         tree = await self._tree()
-        groups = await self._own_groups(volunteer_id, oslo_day(self._clock()))
+        groups = await self._own_groups(volunteer_id, self._today())
         return sorted((GroupRef(g, tree[g][1]) for g in groups), key=lambda g: g.name.casefold())
 
     async def _request_groups(self, volunteer_id: int, day: date) -> set[int]:
@@ -216,6 +219,24 @@ class ShiftsServiceBase:
             if descendants(row["pool_group_id"] or row["group_id"], tree) & member_of
         }
         return own | pooled
+
+    async def _requests(
+        self, shift_rows: list[Row], weeks: dict[tuple[int, date], Row]
+    ) -> dict[int, set[int]]:
+        """Per shift, who asked for it: "want" set after its week was published. A "want" from
+        while the week was planned is a wish the leaders have already seen, not a request waiting
+        for an answer. The leader page and the volunteer's free places both use this."""
+        published: dict[tuple[int, date], list[int]] = {}
+        for shift in shift_rows:
+            week = weeks.get(_week_of(shift)) or {}
+            if week.get("state") == WeekState.PUBLISHED and week.get("published_at"):
+                published.setdefault(_week_of(shift), []).append(shift["id"])
+        asked: dict[int, set[int]] = {}
+        for r in await self.repository.requests(
+            [(ids, weeks[week]["published_at"]) for week, ids in published.items()]
+        ):
+            asked.setdefault(r["shift_id"], set()).add(r["volunteer_id"])
+        return asked
 
     @staticmethod
     def _may_ask(facts: Facts, volunteer_id: int, shift: Row) -> bool:
@@ -309,6 +330,11 @@ def _answer_status(answered: int, shifts: int, week_off: bool) -> AnswerStatus:
     if week_off or (shifts and answered >= shifts):
         return AnswerStatus.DONE
     return AnswerStatus.STARTED if answered else AnswerStatus.NOT_ANSWERED
+
+
+def _week_of(shift: Row) -> tuple[int, date]:
+    """The shift's group and the Monday of its week, the key of ``shift_weeks``."""
+    return shift["group_id"], week_start(oslo_day(shift["starts_at"]))
 
 
 def _semester_start(day: date) -> datetime:

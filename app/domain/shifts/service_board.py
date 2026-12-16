@@ -63,12 +63,7 @@ class BoardMixin(ShiftsServiceBase):
         pool = await self._build_pool(group_id, monday, shift_rows, members, facts)
         now = self._clock()
         row = await self.repository.week_row(group_id, monday) or {}
-        asked: dict[int, list[int]] = {}
-        if row.get("state") == WeekState.PUBLISHED and row.get("published_at"):
-            for r in await self.repository.requests(
-                [s["id"] for s in shift_rows], row["published_at"]
-            ):
-                asked.setdefault(r["shift_id"], []).append(r["volunteer_id"])
+        asked = await self._requests(shift_rows, {(group_id, monday): row})
         views = []
         for shift in shift_rows:
             places, holders = [], []
@@ -99,7 +94,7 @@ class BoardMixin(ShiftsServiceBase):
                     wish_counts=_count_wishes(shift["id"], pool),
                     warnings=shift_warnings(shift["id"], holders) + self._coverage(facts, shift["id"]),
                     requested_by=sorted(
-                        set(asked.get(shift["id"], []))
+                        asked.get(shift["id"], set())
                         - {
                             p["volunteer_id"]
                             for p in facts.placements
@@ -167,13 +162,13 @@ class BoardMixin(ShiftsServiceBase):
         pool_groups = descendants(settings.get("pool_group_id") or group_id, tree)
         members: dict[int, Row] = {}
         for row in await self.repository.members(
-            pool_groups, verv_semesters(monday, oslo_day(self._clock()))
+            pool_groups, verv_semesters(monday, self._today())
         ):
             # Their own group first, when they have a verv there.
             if row["id"] not in members or row["group_id"] == group_id:
                 members[row["id"]] = row
         shift_rows = await self.repository.shifts_between({group_id}, *week_bounds(monday))
-        facts = await Facts.load(self.repository, shift_rows, set(members), today=oslo_day(self._clock()))
+        facts = await Facts.load(self.repository, shift_rows, set(members), today=self._today())
         return shift_rows, members, facts
 
     async def _build_pool(
