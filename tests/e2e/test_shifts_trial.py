@@ -78,6 +78,9 @@ async def test_someone_on_trial_answers_and_a_leader_gives_them_a_trial_shift() 
     assert pool[0].volunteer_id == NORA
     assert pool[0].trial is not None and pool[0].trial.has_trial_shift is False
     assert pool[0].trial.ends_on == date(2027, 1, 25)
+    # Also in a week without shifts.
+    later = await service.get_pool(STJERNESALEN, date(2027, 2, 1), ADMIN)
+    assert (later[0].volunteer_id, later[0].trial) == (NORA, pool[0].trial)
 
     # She answers for the published week; a volunteer who is not on trial cannot.
     await service.set_wishes(NORA, [(places["shift"], WishAnswer.WANT)], _volunteer(NORA))

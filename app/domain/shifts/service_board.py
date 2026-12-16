@@ -175,7 +175,13 @@ class BoardMixin(ShiftsServiceBase):
             if row["id"] not in members or row["group_id"] == group_id:
                 members[row["id"]] = row
         shift_rows = await self.repository.shifts_between({group_id}, *week_bounds(monday))
-        facts = await Facts.load(self.repository, shift_rows, set(members), today=self._today())
+        facts = await Facts.load(
+            self.repository,
+            shift_rows,
+            set(members),
+            today=self._today(),
+            board=(group_id, monday),
+        )
         return shift_rows, members, facts
 
     async def _build_pool(

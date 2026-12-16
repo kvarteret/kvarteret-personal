@@ -124,8 +124,16 @@ class Facts:
 
     @classmethod
     async def load(
-        cls, repo: ShiftsRepository, shift_rows: list[Row], volunteer_ids: set[int], *, today: date
+        cls,
+        repo: ShiftsRepository,
+        shift_rows: list[Row],
+        volunteer_ids: set[int],
+        *,
+        today: date,
+        board: tuple[int, date] | None = None,
     ) -> Facts:
+        """``board`` is a group and the Monday of a week to load for even without shifts there:
+        qualifications, courses and weeks off don't depend on the shifts."""
         tree = await repo.group_tree()
         shift_map = {row["id"]: row for row in shift_rows}
         shift_ids = list(shift_map)
@@ -135,6 +143,9 @@ class Facts:
 
         group_ids = {row["group_id"] for row in shift_rows}
         mondays = {week_start(oslo_day(row["starts_at"])) for row in shift_rows}
+        if board is not None:
+            group_ids.add(board[0])
+            mondays.add(board[1])
         week_states = await repo.week_states({(g, m) for g in group_ids for m in mondays})
 
         pool_groups: dict[int, set[int]] = {}
