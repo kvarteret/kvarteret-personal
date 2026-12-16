@@ -248,6 +248,18 @@ class ShiftsRepository(SqlAlchemyRepository):
             )
         )
 
+    async def lock_volunteers(self, volunteer_ids: set[int]) -> None:
+        """One change at a time to where these people are placed, until the transaction ends. The
+        overlap rule looks at every shift they have, and locking one shift doesn't cover that."""
+        for volunteer_id in sorted(volunteer_ids):
+            await self.execute(
+                select(
+                    func.pg_advisory_xact_lock(
+                        func.hashtextextended(f"shift-volunteer:{volunteer_id}", 0)
+                    )
+                )
+            )
+
     # Shifts, places and placements
 
     async def shift(self, shift_id: int, *, lock: bool = False) -> Row | None:

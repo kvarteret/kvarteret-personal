@@ -105,6 +105,7 @@ class WeekPlanningMixin(BoardMixin):
             await self._require_own_group(volunteer_id, shift)
         if await self.repository.volunteer(volunteer_id) is None:
             raise NotFoundError("Volunteer", volunteer_id)
+        await self.repository.lock_volunteers({volunteer_id})
         facts = await self._facts(shift, volunteer_id)
         placement_facts = facts.placement_facts(
             place_id=place_id, volunteer_id=volunteer_id, by_leader=by_leader, now=self._clock()
@@ -172,10 +173,24 @@ class WeekPlanningMixin(BoardMixin):
         """Moves someone to another place, or swaps them with the one person there. Like placing,
         the leader confirms with ``override`` what the rules refuse about the person (for either
         of the two when swapping); time clashes and the age limit still refuse."""
-        placement, shift = await self._placement_and_shift(placement_id, lock=True)
+        _placement, shift = await self._placement_and_shift(placement_id)
         await self._require_leader(actor, shift["group_id"])
-        _target, target_shift = await self._shift_of_place(target_place_id, lock=True)
+        _target, target_shift = await self._shift_of_place(target_place_id)
         await self._require_leader(actor, target_shift["group_id"])
+        locked = await self._lock_shifts([shift["id"], target_shift["id"]])
+        shift, target_shift = locked[shift["id"]], locked[target_shift["id"]]
+        # Someone may have moved or removed them before the shifts were locked.
+        placement = await self.repository.placement(placement_id)
+        if placement is None or placement["shift_id"] != shift["id"]:
+            raise NotFoundError("Placement", placement_id)
+        moved = {placement["volunteer_id"]}
+        if exchange:
+            moved |= {
+                p["volunteer_id"]
+                for p in await self.repository.placements_on_shifts([target_shift["id"]])
+                if p["place_id"] == target_place_id
+            }
+        await self.repository.lock_volunteers(moved)
         facts = await Facts.load(
             self.repository,
             [shift] if shift["id"] == target_shift["id"] else [shift, target_shift],
@@ -216,6 +231,8 @@ class WeekPlanningMixin(BoardMixin):
             if not fixed:
                 raise ConfirmationRequiredError(refusals)
             raise fixed[0]
+        for group_id, monday in sorted({_week_of(shift), _week_of(target_shift)}):
+            await self.repository.lock_week(group_id, monday)
         # The version is the moved placement's own week, the one the leader is looking at.
         version = await self._touch_week(
             shift, actor, by_leader=True, expected_version=expected_version
@@ -253,6 +270,7 @@ class WeekPlanningMixin(BoardMixin):
         span = partial_span(
             TimeSpan(shift["id"], shift["starts_at"], shift["ends_at"]), arrives_at, leaves_at
         )
+        await self.repository.lock_volunteers({placement["volunteer_id"]})
         facts = await self._facts(shift, placement["volunteer_id"])
         check = check_placement(
             facts.placement_facts(
@@ -324,14 +342,20 @@ class WeekPlanningMixin(BoardMixin):
         await self._require_leader(actor, group_id)
         await self._require_enabled(group_id)
         source, target = week_start(from_week), week_start(to_week)
+        source_shifts = await self.repository.shifts_between({group_id}, *week_bounds(source))
+        locked = await self._lock_shifts(
+            s["id"] for s in await self.repository.shifts_between({group_id}, *week_bounds(target))
+        )
+        target_shifts = list(locked.values())
+        source_facts = await Facts.load(self.repository, source_shifts, set(), today=self._today())
+        await self.repository.lock_volunteers(
+            {p["volunteer_id"] for p in source_facts.placements if not p["absent"]}
+        )
         week_row = await self.repository.lock_week(group_id, target)
         if week_row["state"] == WeekState.PUBLISHED:
             raise WeekPublishedError()
         if expected_version is not None and week_row["version"] != expected_version:
             raise WeekChangedError(week_row["version"])
-        source_shifts = await self.repository.shifts_between({group_id}, *week_bounds(source))
-        target_shifts = await self.repository.shifts_between({group_id}, *week_bounds(target))
-        source_facts = await Facts.load(self.repository, source_shifts, set(), today=self._today())
         by_key = {
             (s["template_id"], oslo_day(s["starts_at"]).weekday()): s
             for s in target_shifts
