@@ -271,6 +271,7 @@ class PoolMemberOut(_Out):
     name: str
     # The group of their verv; people from other bars are marked with where they belong.
     member_of: int
+    member_of_name: str
     qualifications: dict[PlaceKind, QualificationStatus]
     shifts_this_week: int
     shifts_this_month: int

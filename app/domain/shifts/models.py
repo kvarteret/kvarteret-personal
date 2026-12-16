@@ -136,6 +136,8 @@ class PoolMember:
     volunteer_id: int
     name: str
     member_of: int
+    # The name of that group, for people from other bars.
+    member_of_name: str
     qualifications: dict[PlaceKind, QualificationStatus]
     shifts_this_week: int
     shifts_this_month: int

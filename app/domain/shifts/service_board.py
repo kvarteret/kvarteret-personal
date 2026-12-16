@@ -226,6 +226,7 @@ class BoardMixin(ShiftsServiceBase):
                     volunteer_id=volunteer_id,
                     name=full_name(row),
                     member_of=row["group_id"],
+                    member_of_name=facts.tree[row["group_id"]][1],
                     qualifications=qualifications,
                     shifts_this_week=len(this_week),
                     shifts_this_month=sum(

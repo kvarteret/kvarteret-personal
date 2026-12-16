@@ -167,13 +167,14 @@ def test_if_match_is_sent_on_and_a_changed_week_is_refused(api):
 def test_the_pool_shows_who_is_on_trial(api):
     api.service.get_pool.return_value = [
         PoolMember(
-            9, "Nora P", 2, {}, 0, 0, 0, [], AnswerStatus.STARTED, [], {21: WishAnswer.CAN},
+            9, "Nora P", 2, "Stjernesalen", {}, 0, 0, 0, [], AnswerStatus.STARTED, [], {21: WishAnswer.CAN},
             False, None, trial=TrialInfo(date(2027, 1, 25), has_trial_shift=False),
         )
     ]
     member = api.client.get(f"{BASE}/groups/2/weeks/2027-01-11/pool").json()[0]
     assert member["trial"] == {"ends_on": "2027-01-25", "has_trial_shift": False}
     assert member["wishes"] == {"21": "can"}
+    assert member["member_of_name"] == "Stjernesalen"
 
 
 def test_suggestions_carry_their_reason_as_data(api):
