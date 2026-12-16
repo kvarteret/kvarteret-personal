@@ -149,6 +149,7 @@ class BoardMixin(ShiftsServiceBase):
 
     async def get_pool(self, group_id: int, week: date, actor: Actor) -> list[PoolMember]:
         await self._require_leader(actor, group_id)
+        await self._require_enabled(group_id)
         monday = week_start(week)
         shift_rows, members, facts = await self._load_week(group_id, monday)
         return await self._build_pool(group_id, monday, shift_rows, members, facts)

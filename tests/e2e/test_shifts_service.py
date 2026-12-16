@@ -15,6 +15,7 @@ from app.db.session import reset_request_session, set_request_session
 from app.domain.qualifications.tables import PlaceKind
 from app.domain.shifts.errors import (
     ConfirmationRequiredError,
+    GroupNotEnabledError,
     NotQualifiedWarning,
     PrerequisiteOverriddenWarning,
     InvalidInputError,
@@ -446,6 +447,51 @@ async def test_only_a_leader_of_the_volunteers_own_bar_agrees_a_week_off(session
 
     pool = await service.get_pool(STJERNESALEN, WEEK, ADMIN)
     assert next(m for m in pool if m.volunteer_id == KARI).week_off is True
+
+
+async def _leader_of(session, group_id: int) -> Actor:
+    leader = Actor(auth_user_id=uuid4())
+    await session.execute(
+        text("INSERT INTO public.group_admin_memberships (group_id, auth_user_id, created_at) VALUES (:g, :u, now())"),
+        {"g": group_id, "u": leader.auth_user_id},
+    )
+    return leader
+
+
+async def test_only_someone_who_leads_a_group_may_use_it_as_a_pool(session) -> None:
+    service = _service()
+    bar_leader = await _leader_of(session, GRONDAHLS)
+    skjenke_leader = await _leader_of(session, SKJENKE)
+
+    with pytest.raises(NotPermittedError):
+        await service.save_group_settings(GroupSettings(GRONDAHLS, True, SKJENKE), bar_leader)
+    assert (await service.get_group_settings(GRONDAHLS, bar_leader)).enabled is False
+
+    # Their own group is theirs to use, and whoever leads the group above may choose that one.
+    await service.save_group_settings(GroupSettings(GRONDAHLS, True, GRONDAHLS), bar_leader)
+    await service.save_group_settings(GroupSettings(GRONDAHLS, True, SKJENKE), skjenke_leader)
+    assert (await service.get_group_settings(GRONDAHLS, bar_leader)).pool_group_id == SKJENKE
+
+
+async def test_a_bars_leader_saves_other_settings_and_keeps_the_pool(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    bar_leader = await _leader_of(session, STJERNESALEN)
+
+    await service.save_group_settings(GroupSettings(STJERNESALEN, True, SKJENKE, 5), bar_leader)
+    saved = await service.get_group_settings(STJERNESALEN, bar_leader)
+    assert (saved.pool_group_id, saved.training_shifts_needed) == (SKJENKE, 5)
+
+    # Once changed to their own group, the wider pool is not theirs to take back.
+    await service.save_group_settings(GroupSettings(STJERNESALEN, True, None, 5), bar_leader)
+    with pytest.raises(NotPermittedError):
+        await service.save_group_settings(GroupSettings(STJERNESALEN, True, SKJENKE, 5), bar_leader)
+
+
+async def test_a_group_that_does_not_use_skiftlista_has_no_pool(session) -> None:
+    service = _service()
+    with pytest.raises(GroupNotEnabledError):
+        await service.get_pool(GRONDAHLS, WEEK, ADMIN)
 
 
 async def test_a_leader_of_another_group_is_refused_before_learning_if_a_group_exists(
