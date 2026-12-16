@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -11,8 +12,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import reset_request_session, set_request_session
-from app.domain.shifts.errors import OverlappingShiftError, ShiftsError
-from app.domain.shifts.models import GroupSettings
+from app.domain.shifts.errors import NotFoundError, OverlappingShiftError, ShiftsError
+from app.domain.shifts.models import Actor, GroupSettings
+from app.domain.shifts.repository import ShiftsRepository
+from app.domain.shifts.tables import WishAnswer
 from tests.e2e.conftest import requires_e2e_database
 from tests.e2e.test_shifts_service import (
     ADMIN,
@@ -166,3 +169,98 @@ async def test_changes_in_opposite_directions_do_not_deadlock(e2e_engine, places
         async with e2e_engine.connect() as conn:
             rows = await conn.execute(text("SELECT id, place_id FROM public.shift_placements"))
             place_of = {row.id: row.place_id for row in rows if row.id in (kari, ola)}
+
+
+async def _shift_ids(service) -> tuple[int, int]:
+    this, following = [
+        (await service.get_week(STJERNESALEN, week, ADMIN)).shifts[0].shift_id
+        for week in (WEEK, NEXT_WEEK)
+    ]
+    return this, following
+
+
+@pytest.mark.parametrize("copy_first", [True, False])
+async def test_saving_wishes_and_copying_do_not_wait_for_each_other(
+    e2e_engine, places, copy_first
+) -> None:
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+    this, following = await _in_own_transaction(e2e_engine, _shift_ids)
+    answers = [(this, WishAnswer.CAN), (following, WishAnswer.WANT)]
+
+    async def copy(service):
+        await service.copy_week(STJERNESALEN, WEEK, NEXT_WEEK, ADMIN)
+
+    async def save(service):
+        await service.set_wishes(KARI, answers, kari)
+
+    first, second = (copy, save) if copy_first else (save, copy)
+    hold, done = asyncio.Event(), asyncio.Event()
+    one = asyncio.create_task(_in_own_transaction(e2e_engine, first, hold=hold, done=done))
+    await asyncio.wait_for(done.wait(), 10)
+    try:
+        await asyncio.wait_for(_in_own_transaction(e2e_engine, second), 5)
+    finally:
+        hold.set()
+        await asyncio.wait_for(one, 10)
+
+    async with e2e_engine.connect() as conn:
+        saved = await conn.execute(text("SELECT shift_id, answer FROM public.shift_wishes"))
+        assert dict(tuple(row) for row in saved) == {this: "can", following: "want"}
+
+
+async def test_two_saves_of_the_same_wishes_do_not_deadlock(
+    e2e_engine, places, monkeypatch
+) -> None:
+    """The same person on two phones, with the answers in opposite orders."""
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+    answers = [(s, WishAnswer.CAN) for s in await _in_own_transaction(e2e_engine, _shift_ids)]
+    set_wish = ShiftsRepository.set_wish
+
+    async def slowly(self, *args):
+        await set_wish(self, *args)
+        await asyncio.sleep(0.3)
+
+    monkeypatch.setattr(ShiftsRepository, "set_wish", slowly)
+
+    await asyncio.wait_for(
+        asyncio.gather(
+            _in_own_transaction(e2e_engine, lambda s: s.set_wishes(KARI, answers, kari)),
+            _in_own_transaction(e2e_engine, lambda s: s.set_wishes(KARI, answers[::-1], kari)),
+        ),
+        15,
+    )
+
+
+@pytest.mark.parametrize("moving", [False, True])
+async def test_a_place_removed_at_the_same_moment_is_not_found(e2e_engine, places, moving) -> None:
+    async def place_kari(service):
+        return (await service.place_volunteer(places["skjenker1"], KARI, ADMIN)).placement
+
+    if moving:
+        kari = await _in_own_transaction(e2e_engine, place_kari)
+
+    async def take(service):
+        if moving:
+            return await service.move_placement(kari.placement_id, places["skjenker2"], ADMIN)
+        return await service.place_volunteer(places["skjenker2"], KARI, ADMIN)
+
+    ended = await _while_first_is_open(
+        e2e_engine, lambda service: service.remove_place(places["skjenker2"], ADMIN), take
+    )
+
+    assert isinstance(ended, NotFoundError)
+
+
+async def test_someone_removed_at_the_same_moment_is_not_found(e2e_engine, places) -> None:
+    async def place_kari(service):
+        return (await service.place_volunteer(places["skjenker1"], KARI, ADMIN)).placement
+
+    kari = await _in_own_transaction(e2e_engine, place_kari)
+
+    ended = await _while_first_is_open(
+        e2e_engine,
+        lambda service: service.remove_placement(kari.placement_id, ADMIN),
+        lambda service: service.set_placement_times(kari.placement_id, None, None, ADMIN),
+    )
+
+    assert isinstance(ended, NotFoundError)

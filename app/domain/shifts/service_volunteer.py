@@ -349,7 +349,8 @@ class VolunteerMixin(ShiftsServiceBase):
         now = self._clock()
         trials = await self.repository.trials({volunteer_id})
         tree = await self._tree() if trials else {}
-        for shift_id, answer in answers:
+        # By id, so two saves at the same moment never wait for each other.
+        for shift_id, answer in sorted(answers, key=lambda pair: pair[0]):
             shift = await self.repository.shift(shift_id)
             if shift is None:
                 raise NotFoundError("Shift", shift_id)
