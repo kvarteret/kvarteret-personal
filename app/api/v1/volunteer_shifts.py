@@ -326,7 +326,8 @@ async def check_place(actor: Volunteer, service: Service, place_id: int) -> Chec
     responses=_ERRORS,
 )
 async def take_place(actor: Volunteer, service: Service, place_id: int) -> PlacementResultOut:
-    """Take a free place in a published week. The volunteer's answer for the shift becomes want."""
+    """Take a free place in a published week. The volunteer's answer for the shift becomes
+    can, unless it already was want."""
     return placement_result_out(await service.place_volunteer(place_id, _vid(actor), actor))
 
 

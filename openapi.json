@@ -5716,7 +5716,7 @@
     },
     "/api/v1/mobile-card/shifts/places/{place_id}/placement": {
       "post": {
-        "description": "Take a free place in a published week. The volunteer's answer for the shift becomes want.",
+        "description": "Take a free place in a published week. The volunteer's answer for the shift becomes\ncan, unless it already was want.",
         "operationId": "takeShiftPlace",
         "parameters": [
           {
