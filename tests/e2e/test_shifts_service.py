@@ -33,6 +33,7 @@ from app.domain.shifts.models import Actor, GroupSettings, Template
 from app.domain.shifts.repository import ShiftsRepository
 from app.domain.shifts.rules import OSLO
 from app.domain.shifts.service import ShiftsService
+from app.domain.shifts.service_week import _copied_times
 from app.domain.shifts.tables import WeekState, WishAnswer
 from tests.e2e.conftest import requires_e2e_database
 
@@ -946,3 +947,103 @@ async def test_absence_a_leader_reports_marks_a_published_week_as_changed(sessio
 
     await service.report_absence(placement_id, ADMIN)
     assert await changed()
+
+
+NEXT_WEEK = date(2027, 1, 18)
+
+
+async def _next(service: ShiftsService):
+    return (await service.get_week(STJERNESALEN, NEXT_WEEK, ADMIN)).shifts[0]
+
+
+def _who(shift) -> list[tuple[str, list[str]]]:
+    return [(p.place_kind.value, [x.name for x in p.placements]) for p in shift.places]
+
+
+async def test_copying_finds_a_free_place_when_the_places_do_not_line_up(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+    await service.place_volunteer(places["skjenker2"], OLA, ADMIN)
+    # Someone already has the first skjenker place next week, and the leader added one.
+    target = await _next(service)
+    await service.place_volunteer(target.places[1].place_id, SARA, ADMIN, override=True)
+    await service.add_place(places["shift"], PlaceKind.SKJENKER, ADMIN)
+
+    await service.copy_week(STJERNESALEN, WEEK, NEXT_WEEK, ADMIN)
+
+    assert _who(await _next(service)) == [
+        ("skiftleder", []), ("skjenker", ["Sara H"]), ("skjenker", ["Kari B"]),
+        ("skjenker", ["Ola N"]),
+    ]
+
+
+async def test_copying_keeps_when_people_arrive_and_leave(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    # Two people share the place, one after the other.
+    for volunteer, arrives, leaves in ((KARI, None, at(15, 23)), (OLA, at(15, 23), at(16, 1))):
+        placed = await service.place_volunteer(places["skjenker1"], volunteer, ADMIN) if (
+            volunteer == KARI
+        ) else await service.place_volunteer(places["skjenker2"], volunteer, ADMIN)
+        await service.set_placement_times(placed.placement.placement_id, arrives, leaves, ADMIN)
+    await session.execute(text(
+        "UPDATE public.shift_placements SET place_id = :place WHERE volunteer_id = :ola"
+    ), {"place": places["skjenker1"], "ola": OLA})
+
+    await service.copy_week(STJERNESALEN, WEEK, NEXT_WEEK, ADMIN)
+
+    shared = (await _next(service)).places[1].placements
+    assert [(p.name, p.arrives_at, p.leaves_at) for p in shared] == [
+        ("Kari B", None, at(22, 23)), ("Ola N", at(22, 23), at(23, 1)),
+    ]
+
+
+async def test_copied_times_follow_the_clock_and_the_new_hours() -> None:
+    def shift(day, start, end):
+        return {
+            "starts_at": datetime(2027, 3, day, start, tzinfo=OSLO),
+            "ends_at": datetime(2027, 3, day + (end < start), end, tzinfo=OSLO),
+        }
+
+    def moment(day, hour):
+        return datetime(2027, 3, day, hour, tzinfo=OSLO)
+
+    friday, after_clock_change = shift(26, 20, 3), shift(29, 20, 3)
+    late = {"arrives_at": moment(26, 21), "leaves_at": None}
+    # 21:00 in winter time is 21:00 in summer time too.
+    assert _copied_times(late, friday, after_clock_change) == (moment(29, 21), None)
+    # The new shift starts later, or ends before they would come.
+    assert _copied_times(late, friday, shift(29, 22, 3)) == (None, None)
+    assert _copied_times(late, friday, shift(29, 12, 18)) == (None, None)
+
+
+async def test_copying_keeps_the_number_of_places(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    await service.add_place(places["shift"], PlaceKind.SKJENKER, ADMIN)
+    await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+
+    await service.copy_week(STJERNESALEN, WEEK, NEXT_WEEK, ADMIN)
+    assert [kind for kind, _ in _who(await _next(service))] == ["skiftleder"] + ["skjenker"] * 3
+
+    # Fewer again: only places nobody is on go, and Ola keeps the one they have.
+    free = [p for p in (await _first(service)).places if not p.placements]
+    for place in [p for p in free if p.place_kind is PlaceKind.SKJENKER]:
+        await service.remove_place(place.place_id, ADMIN)
+    assert len((await _first(service)).places) == 2
+    last = (await _next(service)).places[3].place_id
+    await service.place_volunteer(last, OLA, ADMIN)
+
+    await service.copy_week(STJERNESALEN, WEEK, NEXT_WEEK, ADMIN)
+
+    assert _who(await _next(service)) == [
+        ("skiftleder", []), ("skjenker", ["Kari B"]), ("skjenker", ["Ola N"]),
+    ]
+
+
+async def _first(service: ShiftsService):
+    return (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0]

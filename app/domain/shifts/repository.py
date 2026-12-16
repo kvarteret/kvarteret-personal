@@ -357,11 +357,23 @@ class ShiftsRepository(SqlAlchemyRepository):
         return await self.fetch_all_mappings(stmt)
 
     async def insert_placement(
-        self, place_id: int, volunteer_id: int, placed_by: UUID | None
+        self,
+        place_id: int,
+        volunteer_id: int,
+        placed_by: UUID | None,
+        *,
+        arrives_at: datetime | None = None,
+        leaves_at: datetime | None = None,
     ) -> int:
         return await self.fetch_scalar(
             insert(shift_placements)
-            .values(place_id=place_id, volunteer_id=volunteer_id, placed_by=placed_by)
+            .values(
+                place_id=place_id,
+                volunteer_id=volunteer_id,
+                placed_by=placed_by,
+                arrives_at=arrives_at,
+                leaves_at=leaves_at,
+            )
             .returning(shift_placements.c.id)
         )
 
