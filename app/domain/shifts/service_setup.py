@@ -9,6 +9,7 @@ from app.domain.qualifications.tables import PlaceKind
 from app.domain.shifts.errors import (
     InvalidInputError,
     NotFoundError,
+    NotPermittedError,
 )
 from app.domain.shifts.facts import (
     descendants,
@@ -51,6 +52,13 @@ class GroupSetupMixin(ShiftsServiceBase):
                 raise InvalidInputError(
                     "pool_group_id", "must be the group itself or a group above it"
                 )
+            # Only someone who leads a group may use it as a pool. A pool already chosen stays
+            # when the bar's own leader saves the other settings.
+            current = await self.repository.settings(settings.group_id) or {}
+            if settings.pool_group_id != current.get("pool_group_id") and not await self._leads(
+                actor, settings.pool_group_id
+            ):
+                raise NotPermittedError(f"Not a leader of group {settings.pool_group_id}.")
         if not 1 <= settings.training_shifts_needed <= 20:
             raise InvalidInputError("training_shifts_needed", "must be 1 to 20")
         await self.repository.save_settings(
