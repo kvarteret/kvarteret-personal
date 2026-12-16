@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import reset_request_session, set_request_session
-from app.domain.qualifications.tables import PlaceKind
+from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
     ConfirmationRequiredError,
     GroupNotEnabledError,
@@ -1112,3 +1112,51 @@ async def test_the_pool_says_what_is_approved_in_a_group_above(session) -> None:
     above = {m.volunteer_id: m.approved_above for m in pool}
     assert above[KARI] == above[EVEN] == [PlaceKind.SKJENKER]
     assert above[OLA] == above[SARA] == []
+
+
+async def test_the_pool_is_the_same_in_a_week_without_shifts(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    # Shifts are only made for the first two weeks.
+    empty_week = date(2027, 2, 1)
+    await session.execute(text("DELETE FROM public.volunteer_qualifications"))
+    # Kari is approved here and Ola above. Even is skiftleder here and trains skjenkere. Sara is
+    # in training, and has no Brannkurs.
+    await session.execute(text("""
+        INSERT INTO public.volunteer_qualifications (volunteer_id, group_id, place_kind, status)
+        VALUES (10, 2, 'skjenker', 'approved'), (11, 1, 'skjenker', 'approved'),
+               (12, 2, 'skiftleder', 'approved'), (12, 2, 'skjenker', 'approved'),
+               (13, 2, 'skjenker', 'in_training')
+    """))
+
+    assert (await service.get_week(STJERNESALEN, empty_week, ADMIN)).shifts == []
+    pool = {m.volunteer_id: m for m in await service.get_pool(STJERNESALEN, empty_week, ADMIN)}
+
+    skjenker, skiftleder = PlaceKind.SKJENKER, PlaceKind.SKIFTLEDER
+    assert pool[KARI].qualifications == {skjenker: QualificationStatus.APPROVED}
+    assert pool[KARI].approved_above == []
+    assert pool[OLA].approved_above == [skjenker]
+    assert pool[EVEN].trains == [skiftleder, skjenker]
+    assert pool[SARA].qualifications == {skjenker: QualificationStatus.IN_TRAINING}
+    assert [(t.place_kind, t.done, t.required) for t in pool[SARA].training] == [(skjenker, 0, 3)]
+    assert [c.course_id for c in pool[SARA].missing_courses] == [BRANNKURS]
+    # What doesn't depend on the shifts is as in a week that has them.
+    for member in await service.get_pool(STJERNESALEN, WEEK, ADMIN):
+        same = pool[member.volunteer_id]
+        assert same.qualifications == member.qualifications
+        assert same.approved_above == member.approved_above
+        assert same.trains == member.trains
+        assert same.training == member.training
+        assert same.missing_courses == member.missing_courses
+
+
+async def test_a_week_off_shows_in_a_week_without_shifts(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    empty_week = date(2027, 2, 1)
+    await service.set_week_off(KARI, empty_week, True, ADMIN)
+
+    pool = {m.volunteer_id: m for m in await service.get_pool(STJERNESALEN, empty_week, ADMIN)}
+
+    assert pool[KARI].week_off is True
+    assert pool[EVEN].week_off is False
