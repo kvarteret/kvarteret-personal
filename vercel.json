@@ -20,6 +20,10 @@
     {
       "path": "/internal/cron/dispatch-email-deliveries",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/internal/cron/delete-old-shift-messages",
+      "schedule": "30 3 * * *"
     }
   ],
   "rewrites": [

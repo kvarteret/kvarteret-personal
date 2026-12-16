@@ -622,6 +622,28 @@ class ShiftsRepository(SqlAlchemyRepository):
             )
         )
 
+    async def clear_absence_messages(self, starts_before: datetime) -> int:
+        """Clears the text on shifts that start before this. Returns how many had one."""
+        old = select(shift_places.c.id).join(shifts).where(shifts.c.starts_at < starts_before)
+        result = await self.session.execute(
+            update(shift_placements)
+            .where(shift_placements.c.absence_message.is_not(None), shift_placements.c.place_id.in_(old))
+            .values(absence_message=None)
+        )
+        return result.rowcount
+
+    async def clear_week_notes(self, weeks_before: date) -> int:
+        """Clears the notes for weeks that start before this. Returns how many there were."""
+        result = await self.session.execute(
+            update(shift_volunteer_weeks)
+            .where(
+                shift_volunteer_weeks.c.note.is_not(None),
+                shift_volunteer_weeks.c.week_start < weeks_before,
+            )
+            .values(note=None)
+        )
+        return result.rowcount
+
     # Templates, venues and closed periods
 
     async def venue_exists(self, venue_id: int) -> bool:

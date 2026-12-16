@@ -1,6 +1,6 @@
 """ShiftsService: the one internal service of Skiftlista.
 
-Every function takes an ``actor``. A leader is an Admin, or a Gruppeadmin of the group or a group
+Every function takes an ``actor``, except the daily job ``delete_old_messages``. A leader is an Admin, or a Gruppeadmin of the group or a group
 above it. A volunteer acts only for themselves, and only in the groups they belong to.
 This file only joins the parts: ``service_week.py`` for a leader's changes, ``service_volunteer.py``
 for the volunteer, ``service_setup.py`` for a group's setup, and under them ``service_board.py`` and

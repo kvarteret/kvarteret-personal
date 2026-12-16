@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+from app.observability import get_logger
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
     InvalidInputError,
@@ -27,6 +28,7 @@ from app.domain.shifts.facts import (
 )
 from app.domain.shifts.models import (
     Actor,
+    DeletedMessages,
     FreePlace,
     OwnPlacement,
     OwnTraining,
@@ -44,6 +46,8 @@ from app.domain.shifts.rules import (
 )
 from app.domain.shifts.tables import WeekState, WishAnswer
 from app.domain.shifts.service_base import ShiftsServiceBase, _week_of
+
+logger = get_logger(__name__)
 
 
 class VolunteerMixin(ShiftsServiceBase):
@@ -399,3 +403,22 @@ class VolunteerMixin(ShiftsServiceBase):
         await self.repository.set_volunteer_week(
             volunteer_id, monday, actor.auth_user_id, note=note
         )
+
+    async def delete_old_messages(self) -> DeletedMessages:
+        """The daily job, so it has no actor. Clears the text of absence messages and week notes
+        one week after their week ended, in every group. That someone was absent or had the week
+        off stays. It takes everything older too, so a missed day is caught up by the next."""
+        this_week = week_start(self._today())
+        # The week that ended last is kept; the one before it ended a week ago or more.
+        first_kept = this_week - timedelta(days=7)
+        starts, _ = week_bounds(first_kept)
+        deleted = DeletedMessages(
+            absence_messages=await self.repository.clear_absence_messages(starts),
+            week_notes=await self.repository.clear_week_notes(first_kept),
+        )
+        logger.info(
+            "shifts.old_messages.deleted",
+            extra={"absences_cleared": deleted.absence_messages, "notes_cleared": deleted.week_notes},
+            after_commit=True,
+        )
+        return deleted
