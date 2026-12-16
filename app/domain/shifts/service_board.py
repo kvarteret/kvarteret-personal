@@ -77,8 +77,11 @@ class BoardMixin(ShiftsServiceBase):
                         continue
                     placement_views.append(self._placement_view(facts, shift, p, now))
                     status = facts.qualification(p["volunteer_id"], shift, kind)
-                    if not p["absent"] and status is not None:
-                        approved, trains = facts.approved_and_trains(p["volunteer_id"], shift)
+                    approved, trains = facts.approved_and_trains(p["volunteer_id"], shift)
+                    # An approved skiftleder counts on any place, also one they aren't qualified for.
+                    if not p["absent"] and (
+                        status is not None or PlaceKind.SKIFTLEDER in approved
+                    ):
                         holders.append(Holder(kind, status, approved, trains))
                 places.append(PlaceView(place_id, kind, place["position"], placement_views))
             views.append(
@@ -92,7 +95,10 @@ class BoardMixin(ShiftsServiceBase):
                     cancelled=shift["cancelled"],
                     places=places,
                     wish_counts=_count_wishes(shift["id"], pool),
-                    warnings=shift_warnings(shift["id"], holders) + self._coverage(facts, shift["id"]),
+                    # Nobody works a cancelled shift, so there is nothing to warn about.
+                    warnings=[]
+                    if shift["cancelled"]
+                    else shift_warnings(shift["id"], holders) + self._coverage(facts, shift["id"]),
                     requested_by=sorted(
                         asked.get(shift["id"], set())
                         - {
@@ -116,21 +122,21 @@ class BoardMixin(ShiftsServiceBase):
     def _placement_view(self, facts: Facts, shift: Row, p: Row, now: datetime) -> PlacementView:
         """One person on the board, with what the rules say about them now. Refusals become
         ``NoLongerAllowedWarning``: the placement stays, and the leader sees it must be fixed."""
-        check = check_placement(
-            facts.placement_facts(
-                place_id=p["place_id"],
-                volunteer_id=p["volunteer_id"],
-                by_leader=True,
-                now=now,
-                span=span_of(shift, p),
-                # Compared with everyone else, not with this placement itself.
-                ignore={p["id"]},
-            ),
-            override=True,
-        )
-        warnings: list[ShiftWarning] = list(check.warnings)
+        warnings: list[ShiftWarning] = []
         if not shift["cancelled"]:
-            warnings += [
+            check = check_placement(
+                facts.placement_facts(
+                    place_id=p["place_id"],
+                    volunteer_id=p["volunteer_id"],
+                    by_leader=True,
+                    now=now,
+                    span=span_of(shift, p),
+                    # Compared with everyone else, not with this placement itself.
+                    ignore={p["id"]},
+                ),
+                override=True,
+            )
+            warnings = check.warnings + [
                 NoLongerAllowedWarning(p["place_id"], p["volunteer_id"], refusal)
                 for refusal in check.refusals
             ]
@@ -196,6 +202,8 @@ class BoardMixin(ShiftsServiceBase):
         ]
         finished = await self._finished_training_shifts(in_training)
         trials = await self._trial_info(members, facts)
+        # Volunteers aren't asked about a cancelled shift, so it isn't missing an answer.
+        open_shifts = {s["id"] for s in shift_rows if not s["cancelled"]}
         result = []
         for volunteer_id, row in members.items():
             own = [p for p in month_rows if p["volunteer_id"] == volunteer_id and not p["absent"]]
@@ -225,7 +233,9 @@ class BoardMixin(ShiftsServiceBase):
                     ),
                     minutes_this_week=sum(_minutes(p) for p in this_week),
                     busy_days=sorted({oslo_day(p["starts_at"]) for p in this_week}),
-                    answer_status=_answer_status(len(wishes), len(shift_rows), week_off),
+                    answer_status=_answer_status(
+                        len(wishes.keys() & open_shifts), len(open_shifts), week_off
+                    ),
                     training=[
                         TrainingProgress(
                             PlaceKind(q["place_kind"]),

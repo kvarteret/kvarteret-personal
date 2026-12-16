@@ -890,3 +890,38 @@ async def test_someone_who_asked_and_was_removed_still_asks_but_not_after_absenc
     assert await _asked(service, KARI) == ([], False)
     await service.place_volunteer(places["skjenker1"], OLA, ADMIN)
     assert await _asked(service, KARI) == ([], False)
+
+
+async def test_a_cancelled_shift_has_no_warnings_and_needs_no_answer(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    # Two shifts that week: Friday's, and one the day before that is cancelled.
+    cancelled = await session.scalar(text("""
+        INSERT INTO public.shifts (group_id, venue_id, title, starts_at, ends_at)
+        VALUES (2, 1, 'Ekstra', '2027-01-14 20:00+01', '2027-01-15 02:00+01') RETURNING id
+    """))
+    place = await session.scalar(text(
+        "INSERT INTO public.shift_places (shift_id, place_kind, position) "
+        "VALUES (:shift, 'skiftleder', 0) RETURNING id"
+    ), {"shift": cancelled})
+    # Not qualified: red on a shift that is on.
+    await service.place_volunteer(place, KARI, ADMIN, override=True)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    await session.execute(text(
+        "INSERT INTO public.shift_wishes (volunteer_id, shift_id, answer) VALUES (12, :shift, 'can')"
+    ), {"shift": places["shift"]})
+
+    async def board():
+        week = await service.get_week(STJERNESALEN, WEEK, ADMIN)
+        shift = next(s for s in week.shifts if s.shift_id == cancelled)
+        pool = await service.get_pool(STJERNESALEN, WEEK, ADMIN)
+        even = next(m for m in pool if m.volunteer_id == EVEN)
+        return shift.warnings + shift.places[0].placements[0].warnings, even.answer_status.value
+
+    warnings, answered = await board()
+    assert warnings and answered == "started"
+
+    await service.cancel_shift(cancelled, ADMIN)
+
+    assert await board() == ([], "done")
