@@ -1093,3 +1093,22 @@ async def test_an_autumn_verv_shows_free_places_this_semester_and_the_next(sessi
     assert await days(december) == {date(2026, 12, 18), FRIDAY}
     # In January it no longer counts.
     assert await days(NOW) == set()
+
+
+async def test_the_pool_says_what_is_approved_in_a_group_above(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    await session.execute(text("DELETE FROM public.volunteer_qualifications"))
+    # Kari is approved above, Ola here, Even in both, Sara is only in training above.
+    await session.execute(text("""
+        INSERT INTO public.volunteer_qualifications (volunteer_id, group_id, place_kind, status)
+        VALUES (10, 1, 'skjenker', 'approved'), (11, 2, 'skjenker', 'approved'),
+               (12, 1, 'skjenker', 'approved'), (12, 2, 'skjenker', 'approved'),
+               (13, 1, 'skjenker', 'in_training')
+    """))
+
+    pool = await service.get_pool(STJERNESALEN, WEEK, ADMIN)
+
+    above = {m.volunteer_id: m.approved_above for m in pool}
+    assert above[KARI] == above[EVEN] == [PlaceKind.SKJENKER]
+    assert above[OLA] == above[SARA] == []

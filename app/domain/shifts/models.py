@@ -158,6 +158,9 @@ class PoolMember:
     missing_courses: list[MissingCourse] = field(default_factory=list)
     # The place kinds they are approved for and take training shifts for.
     trains: list[PlaceKind] = field(default_factory=list)
+    # The place kinds they are approved for in a group above this one. Training or approving
+    # them here changes nothing.
+    approved_above: list[PlaceKind] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)

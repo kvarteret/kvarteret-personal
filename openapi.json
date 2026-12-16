@@ -2977,6 +2977,13 @@
           "answer_status": {
             "$ref": "#/components/schemas/AnswerStatus"
           },
+          "approved_above": {
+            "items": {
+              "$ref": "#/components/schemas/PlaceKind"
+            },
+            "title": "Approved Above",
+            "type": "array"
+          },
           "busy_days": {
             "items": {
               "format": "date",
@@ -3094,7 +3101,8 @@
           "week_note",
           "trial",
           "missing_courses",
-          "trains"
+          "trains",
+          "approved_above"
         ],
         "title": "PoolMemberOut",
         "type": "object"
