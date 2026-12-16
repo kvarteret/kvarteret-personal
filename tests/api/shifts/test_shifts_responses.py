@@ -80,3 +80,9 @@ def test_dates_are_iso_strings() -> None:
         "volunteer_id": 7,
         "day": "2027-01-15",
     }
+
+
+def test_a_wrong_value_names_the_field_and_sends_no_text() -> None:
+    error = InvalidInputError("last", "must not be before the start")
+    assert error_body(error).data == {"field": "last"}
+    assert "must not be before the start" in str(error)

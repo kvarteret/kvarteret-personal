@@ -109,3 +109,45 @@ async def test_a_leader_reads_the_board_and_places_with_the_week_version(places,
 
     pool = (await client.get(f"{week_url}/pool")).json()
     assert {m["volunteer_id"] for m in pool} >= {KARI, 12}
+
+
+async def test_copying_and_absence_check_the_week_version(places, client) -> None:
+    week_url = f"{BASE}/groups/{STJERNESALEN}/weeks/{WEEK.isoformat()}"
+    stale = {**WRITE, "If-Match": "999"}
+    placed = await client.post(
+        f"{BASE}/places/{places['skjenker1']}/placements", json={"volunteer_id": KARI}, headers=WRITE
+    )
+    absence_url = f"{BASE}/placements/{placed.json()['placement']['placement_id']}/absence"
+
+    for refused in (
+        await client.post(f"{week_url}/copy", json={"from_week": "2027-01-18"}, headers=stale),
+        await client.post(absence_url, headers=stale),
+        await client.delete(absence_url, headers=stale),
+    ):
+        assert refused.status_code == 409
+        assert refused.json() == {"code": "week_changed", "data": {"version": 1}}
+
+    current = {**WRITE, "If-Match": placed.headers["etag"]}
+    reported = await client.post(absence_url, headers=current)
+    assert reported.status_code == 200
+    copied = await client.post(
+        f"{week_url}/copy",
+        json={"from_week": "2027-01-18"},
+        headers={**WRITE, "If-Match": reported.headers["etag"]},
+    )
+    assert copied.status_code == 200
+
+
+async def test_a_time_without_a_time_zone_is_a_wrong_value(places, client) -> None:
+    placed = await client.post(
+        f"{BASE}/places/{places['skjenker1']}/placements", json={"volunteer_id": KARI}, headers=WRITE
+    )
+    times_url = f"{BASE}/placements/{placed.json()['placement']['placement_id']}/times"
+
+    refused = await client.put(times_url, json={"arrives_at": "2027-01-15T21:00:00"}, headers=WRITE)
+    allowed = await client.put(
+        times_url, json={"arrives_at": "2027-01-15T21:00:00+01:00"}, headers=WRITE
+    )
+
+    assert refused.status_code == 422
+    assert allowed.status_code == 200

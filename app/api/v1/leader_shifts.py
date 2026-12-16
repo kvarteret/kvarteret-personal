@@ -24,7 +24,7 @@ from datetime import date, datetime, time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.api.v1.volunteer_shifts import (
     MAX_TEXT,
@@ -418,10 +418,19 @@ async def unpublish(
     responses=_ERRORS,
 )
 async def copy_week(
-    actor: Leader, service: Service, response: Response, group_id: int, week: date, payload: CopyWeekIn
+    actor: Leader,
+    service: Service,
+    response: Response,
+    group_id: int,
+    week: date,
+    payload: CopyWeekIn,
+    if_match: IfMatch = None,
 ) -> WeekOut:
     """Copy who works where from ``from_week`` to this draft week, where the rules allow."""
-    return _week(await service.copy_week(group_id, payload.from_week, week, actor), response)
+    copied = await service.copy_week(
+        group_id, payload.from_week, week, actor, expected_version=_version(if_match)
+    )
+    return _week(copied, response)
 
 
 # Placing
@@ -443,8 +452,8 @@ class MoveIn(_In):
 
 class TimesIn(_In):
     # Null: from the start, or to the end, of the shift.
-    arrives_at: datetime | None = None
-    leaves_at: datetime | None = None
+    arrives_at: AwareDatetime | None = None
+    leaves_at: AwareDatetime | None = None
 
 
 @router.get(
@@ -568,9 +577,12 @@ async def report_absence(
     response: Response,
     placement_id: int,
     payload: AbsenceIn | None = None,
+    if_match: IfMatch = None,
 ) -> PlacementOut:
     message = payload.message if payload else None
-    placement = await service.report_absence(placement_id, actor, message)
+    placement = await service.report_absence(
+        placement_id, actor, message, expected_version=_version(if_match)
+    )
     _etag(response, placement.week_version)
     return PlacementOut.model_validate(placement)
 
@@ -582,9 +594,15 @@ async def report_absence(
     responses=_ERRORS,
 )
 async def withdraw_absence(
-    actor: Leader, service: Service, response: Response, placement_id: int
+    actor: Leader,
+    service: Service,
+    response: Response,
+    placement_id: int,
+    if_match: IfMatch = None,
 ) -> PlacementOut:
-    placement = await service.withdraw_absence(placement_id, actor)
+    placement = await service.withdraw_absence(
+        placement_id, actor, expected_version=_version(if_match)
+    )
     _etag(response, placement.week_version)
     return PlacementOut.model_validate(placement)
 
