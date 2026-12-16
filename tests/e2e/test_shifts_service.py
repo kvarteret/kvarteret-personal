@@ -1047,3 +1047,47 @@ async def test_copying_keeps_the_number_of_places(session) -> None:
 
 async def _first(service: ShiftsService):
     return (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0]
+
+
+async def test_in_december_a_spring_verv_shows_januarys_free_places(session) -> None:
+    # Kari's verv is for spring 2027 only.
+    december = ShiftsService(
+        ShiftsRepository(), clock=lambda: datetime(2026, 12, 14, 12, 0, tzinfo=OSLO)
+    )
+    await _setup_stjernesalen(december)
+    await december.generate_shifts(STJERNESALEN, date(2026, 12, 18), date(2026, 12, 18), ADMIN)
+    await december.publish_week(STJERNESALEN, date(2026, 12, 18), ADMIN)
+    await december.publish_week(STJERNESALEN, WEEK, ADMIN)
+    places = await _places(december)
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    assert [g.group_id for g in await december.get_volunteer_access(KARI, kari)] == [STJERNESALEN]
+    free = await december.list_free_places(KARI, date(2026, 12, 14), None, kari)
+
+    # Not December's shift: the verv doesn't count yet then.
+    assert {f.starts_at.date() for f in free} == {FRIDAY}
+    assert next(f for f in free if f.place_kind is PlaceKind.SKJENKER).action == "take"
+    await december.place_volunteer(places["skjenker1"], KARI, kari)
+
+
+async def test_an_autumn_verv_shows_free_places_this_semester_and_the_next(session) -> None:
+    await session.execute(text(
+        "UPDATE public.role_assignments SET semester = 20262 WHERE volunteer_id = 10"
+    ))
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    async def days(now: datetime) -> set[date]:
+        service = ShiftsService(ShiftsRepository(), clock=lambda: now)
+        free = await service.list_free_places(KARI, now.date(), None, kari)
+        return {f.starts_at.date() for f in free}
+
+    december = datetime(2026, 12, 14, 12, 0, tzinfo=OSLO)
+    service = ShiftsService(ShiftsRepository(), clock=lambda: december)
+    await _setup_stjernesalen(service)
+    await service.generate_shifts(STJERNESALEN, date(2026, 12, 18), date(2026, 12, 18), ADMIN)
+    await service.publish_week(STJERNESALEN, date(2026, 12, 18), ADMIN)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+
+    assert await days(december) == {date(2026, 12, 18), FRIDAY}
+    # In January it no longer counts.
+    assert await days(NOW) == set()

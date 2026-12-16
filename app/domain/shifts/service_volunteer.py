@@ -56,14 +56,13 @@ class VolunteerMixin(ShiftsServiceBase):
         where they have a qualification, which they ask for. Each row says which (``action``)."""
         self._require_self(actor, volunteer_id)
         today = self._today()
-        own = await self._own_groups(volunteer_id, today)
-        groups = await self._request_groups(volunteer_id, today)
+        enabled = {row["group_id"] for row in await self.repository.enabled_settings()}
         starts, _ = week_bounds(first)
         ends = week_bounds(last)[1] if last is not None else None
         now = self._clock()
         shift_rows = [
             s
-            for s in await self.repository.shifts_between(groups, starts, ends)
+            for s in await self.repository.shifts_between(enabled, starts, ends)
             if not s["cancelled"]
             and s["starts_at"] > now
             and first <= oslo_day(s["starts_at"])
@@ -77,12 +76,23 @@ class VolunteerMixin(ShiftsServiceBase):
             for s in shift_rows
             if (weeks.get(_week_of(s)) or {}).get("state") == WeekState.PUBLISHED
         ]
+        # Which bars are theirs depends on the verv that count on the shift's day, not today's.
+        own: dict[int, set[int]] = {}
+        askable: dict[int, set[int]] = {}
+        for s in shift_rows:
+            day = oslo_day(s["starts_at"])
+            if semester_of(day) not in own:
+                own[semester_of(day)] = await self._own_groups(volunteer_id, day)
+                askable[semester_of(day)] = await self._request_groups(volunteer_id, day)
+        shift_rows = [
+            s for s in shift_rows if s["group_id"] in askable[semester_of(oslo_day(s["starts_at"]))]
+        ]
         facts = await Facts.load(self.repository, shift_rows, {volunteer_id}, today=today)
         asked = await self._requests(shift_rows, weeks)
         draft_shifts: dict[int, bool] = {}
         free = []
         for shift in shift_rows:
-            other_bar = shift["group_id"] not in own
+            other_bar = shift["group_id"] not in own[semester_of(oslo_day(shift["starts_at"]))]
             on_trial = bool(facts.trials.get(volunteer_id))
             may_ask = self._may_ask(facts, volunteer_id, shift) and (
                 not on_trial or facts.trial(volunteer_id, shift) is not None
