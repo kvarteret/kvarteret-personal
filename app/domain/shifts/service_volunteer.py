@@ -1,6 +1,5 @@
-"""The volunteer's side: own shifts, free places to take or ask for, wishes, absence, the week note
-and the bars a board member works in.
-"""
+"""The volunteer's side: own shifts, free places to take or ask for, wishes, absence and the week
+note."""
 
 from __future__ import annotations
 

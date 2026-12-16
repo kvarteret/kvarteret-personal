@@ -135,10 +135,11 @@ async def seed_shifts(database_url: str) -> None:
     admin = Actor(auth_user_id=dev_auth_user_id(DEV_ADMIN_EMAIL), is_admin=True)
     try:
         async with session_scope(runtime) as session:
-            await ensure_only_fake_people(session)
+            # First: nothing is written then, so a developer's own test person is no problem.
             if await session.scalar(select(shift_templates.c.id).limit(1)) is not None:
                 print("Skiftlista data already seeded; skipping.")
                 return
+            await ensure_only_fake_people(session)
             skjenke_id = await session.scalar(
                 select(groups.c.id).where(groups.c.name == "Skjenkegruppen")
             )
