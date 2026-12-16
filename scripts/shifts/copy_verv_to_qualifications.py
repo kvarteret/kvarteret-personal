@@ -8,7 +8,7 @@ group, so they count in every bar below it. Run in January 2027, it counts sprin
 - People with only older verv get nothing. The report says how many they are, since some may need
   a qualification by hand.
 - Pensjonist and Hjelpsom in a group that has both bar and kitchen verv give nothing either: the
-  verv doesn't say which they did. The report lists them for a person to decide.
+  verv doesn't say which they did. They are counted, for a person to decide.
 - Dry run by default: nothing is written; it prints the semesters, counts per verv and the
   verv it does not recognise. No names are printed.
 - ``--apply`` writes, and only when ``COPY_CONFIRM`` equals the whole target, written
