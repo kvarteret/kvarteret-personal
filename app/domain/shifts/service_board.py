@@ -259,6 +259,16 @@ class BoardMixin(ShiftsServiceBase):
                         facts.approved_and_trains(volunteer_id, {"group_id": group_id})[1],
                         key=lambda kind: kind.value,
                     ),
+                    approved_above=sorted(
+                        {
+                            PlaceKind(q["place_kind"])
+                            for q in facts.qualifications
+                            if q["volunteer_id"] == volunteer_id
+                            and q["group_id"] in chain - {group_id}
+                            and q["status"] == QualificationStatus.APPROVED.value
+                        },
+                        key=lambda kind: kind.value,
+                    ),
                 )
             )
         # People on trial first: a leader must give them a trial shift.

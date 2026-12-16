@@ -290,6 +290,8 @@ class PoolMemberOut(_Out):
     # The place kinds they take training shifts for: skiftleder (training skiftledere),
     # skjenker or kokk (training new members).
     trains: list[PlaceKind]
+    # The place kinds they are approved for in a group above, where training here has no effect.
+    approved_above: list[PlaceKind]
 
 
 class SuggestionOut(_Out):
