@@ -11,6 +11,8 @@ from app.domain.shifts.errors import (
     InvalidInputError,
     NotFoundError,
     NotPermittedError,
+    OverlappingShiftError,
+    PlaceTakenError,
     ShiftEndedError,
     ShiftStartedError,
     ShiftsError,
@@ -21,6 +23,7 @@ from app.domain.shifts.facts import (
     full_name,
     oslo_day,
     semester_of,
+    span_of,
     trial_for,
 )
 from app.domain.shifts.models import (
@@ -256,11 +259,48 @@ class VolunteerMixin(ShiftsServiceBase):
             self._require_self(actor, placement["volunteer_id"])
         if self._clock() >= shift["ends_at"]:
             raise ShiftEndedError()
+        if placement["absent"] and not absent:
+            await self._require_still_free(placement, shift, actor)
         version = await self._touch_week(shift, actor, by_leader=False)
+        if absent:
+            await self._close_request(placement["volunteer_id"], shift)
         await self.repository.update_placement(
             placement_id, absent=absent, absence_message=message.strip() if message else None
         )
         return (await self._result(placement_id, [], version)).placement
+
+    async def _require_still_free(self, placement: Row, shift: Row, actor: Actor) -> None:
+        """Refuses when someone has the place now, or the volunteer is on another shift at the
+        same time. Nothing else is checked: they already had the place."""
+        volunteer_id = placement["volunteer_id"]
+        facts = await self._facts(shift, volunteer_id)
+        check = check_placement(
+            facts.placement_facts(
+                place_id=placement["place_id"],
+                volunteer_id=volunteer_id,
+                # Other shifts they are absent from don't count, as when a leader places them.
+                by_leader=True,
+                now=self._clock(),
+                span=span_of(shift, placement),
+                ignore={placement["id"]},
+            ),
+            override=True,
+        )
+        clashes = [
+            r for r in check.refusals if isinstance(r, PlaceTakenError | OverlappingShiftError)
+        ]
+        if not clashes:
+            return
+        if actor.volunteer_id == volunteer_id:
+            await self._mark_unpublished(clashes)
+        raise clashes[0]
+
+    async def _close_request(self, volunteer_id: int, shift: Row) -> None:
+        """Someone who asked for the shift and then reports absence no longer asks for it."""
+        weeks = await self.repository.weeks_of({_week_of(shift)})
+        asked = await self._requests([shift], weeks)
+        if volunteer_id in asked.get(shift["id"], set()):
+            await self.repository.set_wish(volunteer_id, shift["id"], WishAnswer.CAN.value)
 
     # Wishes and weeks
 

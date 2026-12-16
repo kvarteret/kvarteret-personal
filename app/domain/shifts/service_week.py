@@ -4,6 +4,7 @@ and cancelled shifts.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import date, datetime, timedelta
 
 from app.domain.qualifications.tables import PlaceKind
@@ -21,6 +22,7 @@ from app.domain.shifts.facts import (
     Facts,
     oslo_day,
     span_of,
+    whole_shift,
 )
 from app.domain.shifts.models import (
     Actor,
@@ -119,23 +121,31 @@ class WeekPlanningMixin(BoardMixin):
         version = await self._touch_week(
             shift, actor, by_leader=by_leader, expected_version=expected_version
         )
-        # An absent holder stays responsible until someone takes the place, and is then removed.
+        await self._remove_absent_holders(facts, place_id, placement_facts.span)
+        placement_id = await self.repository.insert_placement(
+            place_id, volunteer_id, actor.auth_user_id
+        )
+        if not by_leader and facts.wish(volunteer_id, shift) is not WishAnswer.WANT:
+            # Taking the place yourself replaces an earlier "cannot". Not "want", which in a
+            # published week means asking for the shift.
+            await self.repository.set_wish(volunteer_id, shift["id"], WishAnswer.CAN.value)
+        return await self._result(placement_id, check.warnings, version)
+
+    async def _remove_absent_holders(
+        self, facts: Facts, place_id: int, span: TimeSpan, ignore: Collection[int] = ()
+    ) -> None:
+        """An absent holder stays responsible until someone takes the place, and is then removed."""
+        shift = facts.shifts[facts.places[place_id]["shift_id"]]
         await self.repository.delete_placements(
             [
                 p["id"]
                 for p in facts.placements
                 if p["place_id"] == place_id
                 and p["absent"]
-                and span_of(shift, p).overlaps(placement_facts.span)
+                and p["id"] not in ignore
+                and span_of(shift, p).overlaps(span)
             ]
         )
-        placement_id = await self.repository.insert_placement(
-            place_id, volunteer_id, actor.auth_user_id
-        )
-        if not by_leader:
-            # Taking the place yourself replaces an earlier "cannot".
-            await self.repository.set_wish(volunteer_id, shift["id"], WishAnswer.WANT.value)
-        return await self._result(placement_id, check.warnings, version)
 
     async def remove_placement(
         self, placement_id: int, actor: Actor, *, expected_version: int | None = None
@@ -212,7 +222,14 @@ class WeekPlanningMixin(BoardMixin):
         )
         if _week_of(target_shift) != _week_of(shift):
             await self._touch_week(target_shift, actor, by_leader=True)
+        if not placement["absent"]:
+            await self._remove_absent_holders(
+                facts, target_place_id, whole_shift(target_shift), ignore
+            )
         if swap is not None:
+            await self._remove_absent_holders(
+                facts, placement["place_id"], whole_shift(shift), ignore
+            )
             await self.repository.update_placement(
                 swap["id"], place_id=placement["place_id"], arrives_at=None, leaves_at=None
             )
@@ -334,6 +351,7 @@ class WeekPlanningMixin(BoardMixin):
                 )
             )
             if not check.refusals:
+                await self._remove_absent_holders(facts, place_id, whole_shift(shift))
                 await self.repository.insert_placement(place_id, volunteer_id, actor.auth_user_id)
         await self.repository.bump_week(group_id, target, actor.auth_user_id)
         return await self.get_week(group_id, target, actor)
