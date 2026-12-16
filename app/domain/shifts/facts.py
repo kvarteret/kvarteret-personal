@@ -24,7 +24,7 @@ from app.domain.shifts.rules import (
     week_start,
 )
 from app.domain.shifts.tables import WeekState, WishAnswer
-from app.shared.semester import get_current_semester_code
+from app.shared.semester import get_current_semester_code, get_next_semester_code
 
 
 def semester_of(day: date) -> int:
@@ -32,11 +32,11 @@ def semester_of(day: date) -> int:
 
 
 def verv_semesters(day: date, today: date | None) -> set[int]:
-    """The semesters whose verv count for ``day``. Planning ahead across a semester change (in
+    """The semesters whose verv count for ``day``. Planning ahead into the next semester (in
     December for January, in June for August), a verv in today's semester counts too: next
-    semester's verv are often registered only when it starts."""
+    semester's verv are often registered only when it starts. Not further ahead than that."""
     semesters = {semester_of(day)}
-    if today is not None and day > today:
+    if today is not None and get_next_semester_code(semester_of(today)) == semester_of(day):
         semesters.add(semester_of(today))
     return semesters
 
