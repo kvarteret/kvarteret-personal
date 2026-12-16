@@ -228,11 +228,12 @@ def _semester_index(code: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class Holder:
-    """Someone on a shift: the place they hold and their status for it, the place kinds they are
-    approved for, and the place kinds they take training shifts for."""
+    """Someone on a shift: the place they hold and their status for it (None when a leader placed
+    an approved skiftleder on a place they aren't qualified for), the place kinds they are approved
+    for, and the place kinds they take training shifts for."""
 
     place_kind: PlaceKind
-    status: QualificationStatus
+    status: QualificationStatus | None
     approved: frozenset[PlaceKind] = frozenset()
     trains: frozenset[PlaceKind] = frozenset()
 

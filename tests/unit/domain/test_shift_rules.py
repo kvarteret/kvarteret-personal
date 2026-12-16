@@ -512,3 +512,13 @@ def test_someone_on_trial_never_takes_a_place_themselves() -> None:
     assert NotPermittedError in _refusals(on_trial)
     # A leader places them.
     assert _refusals(replace(on_trial, by_leader=True)) == []
+
+
+def test_an_approved_skiftleder_counts_on_a_place_they_are_not_qualified_for() -> None:
+    training = QualificationStatus.IN_TRAINING
+    skiftleder, skjenker = PlaceKind.SKIFTLEDER, PlaceKind.SKJENKER
+    only_skiftleder = frozenset({skiftleder})
+    # A leader confirmed them on a skjenker place; they still lead and train on the shift.
+    trainer = Holder(skjenker, None, only_skiftleder, only_skiftleder)
+
+    assert shift_warnings(1, [Holder(skiftleder, training), trainer]) == []
