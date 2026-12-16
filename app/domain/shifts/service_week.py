@@ -307,7 +307,15 @@ class WeekPlanningMixin(BoardMixin):
         await self.repository.bump_week(group_id, monday, None)
         return WeekStatus(monday, state, changed_after_publish=False, version=row["version"] + 1)
 
-    async def copy_week(self, group_id: int, from_week: date, to_week: date, actor: Actor) -> Week:
+    async def copy_week(
+        self,
+        group_id: int,
+        from_week: date,
+        to_week: date,
+        actor: Actor,
+        *,
+        expected_version: int | None = None,
+    ) -> Week:
         """Copies who works where from one week to the matching shifts of another draft week.
 
         Shifts match when they come from the same template on the same weekday. A placement is
@@ -319,6 +327,8 @@ class WeekPlanningMixin(BoardMixin):
         week_row = await self.repository.lock_week(group_id, target)
         if week_row["state"] == WeekState.PUBLISHED:
             raise WeekPublishedError()
+        if expected_version is not None and week_row["version"] != expected_version:
+            raise WeekChangedError(week_row["version"])
         source_shifts = await self.repository.shifts_between({group_id}, *week_bounds(source))
         target_shifts = await self.repository.shifts_between({group_id}, *week_bounds(target))
         source_facts = await Facts.load(self.repository, source_shifts, set(), today=self._today())

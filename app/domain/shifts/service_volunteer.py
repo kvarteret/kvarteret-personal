@@ -244,15 +244,32 @@ class VolunteerMixin(ShiftsServiceBase):
         ]
 
     async def report_absence(
-        self, placement_id: int, actor: Actor, message: str | None = None
+        self,
+        placement_id: int,
+        actor: Actor,
+        message: str | None = None,
+        *,
+        expected_version: int | None = None,
     ) -> Placement:
-        return await self._set_absence(placement_id, actor, absent=True, message=message)
+        return await self._set_absence(
+            placement_id, actor, absent=True, message=message, expected_version=expected_version
+        )
 
-    async def withdraw_absence(self, placement_id: int, actor: Actor) -> Placement:
-        return await self._set_absence(placement_id, actor, absent=False, message=None)
+    async def withdraw_absence(
+        self, placement_id: int, actor: Actor, *, expected_version: int | None = None
+    ) -> Placement:
+        return await self._set_absence(
+            placement_id, actor, absent=False, message=None, expected_version=expected_version
+        )
 
     async def _set_absence(
-        self, placement_id: int, actor: Actor, *, absent: bool, message: str | None
+        self,
+        placement_id: int,
+        actor: Actor,
+        *,
+        absent: bool,
+        message: str | None,
+        expected_version: int | None,
     ) -> Placement:
         placement, shift = await self._placement_and_shift(placement_id, lock=True)
         if not await self._leads(actor, shift["group_id"]):
@@ -261,7 +278,13 @@ class VolunteerMixin(ShiftsServiceBase):
             raise ShiftEndedError()
         if placement["absent"] and not absent:
             await self._require_still_free(placement, shift, actor)
-        version = await self._touch_week(shift, actor, by_leader=False)
+        version = await self._touch_week(
+            shift,
+            actor,
+            # Reported by someone else than the volunteer: a leader's change to the week.
+            by_leader=actor.volunteer_id != placement["volunteer_id"],
+            expected_version=expected_version,
+        )
         if absent:
             await self._close_request(placement["volunteer_id"], shift)
         await self.repository.update_placement(

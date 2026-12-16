@@ -130,10 +130,11 @@ class PlaceKindNotAllowedError(ShiftsError):
 
 
 class InvalidInputError(ShiftsError):
+    """``reason`` is English text for the log, so it is only in the message, not in the data."""
+
     def __init__(self, field: str, reason: str) -> None:
         super().__init__(f"Invalid {field}: {reason}")
         self.field = field
-        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)

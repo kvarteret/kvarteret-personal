@@ -925,3 +925,24 @@ async def test_a_cancelled_shift_has_no_warnings_and_needs_no_answer(session) ->
     await service.cancel_shift(cancelled, ADMIN)
 
     assert await board() == ([], "done")
+
+
+async def test_absence_a_leader_reports_marks_a_published_week_as_changed(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    placed = await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+    placement_id = placed.placement.placement_id
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    async def changed() -> bool:
+        week = await service.get_week(STJERNESALEN, WEEK, ADMIN)
+        return week.changed_after_publish_at is not None
+
+    await service.report_absence(placement_id, kari)
+    await service.withdraw_absence(placement_id, kari)
+    assert not await changed()
+
+    await service.report_absence(placement_id, ADMIN)
+    assert await changed()
