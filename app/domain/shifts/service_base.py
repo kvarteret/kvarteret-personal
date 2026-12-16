@@ -342,7 +342,3 @@ def _semester_start(day: date) -> datetime:
     code = semester_of(day)
     start = date(code // 10, 1 if code % 10 == 1 else 7, 1)
     return datetime.combine(start, time(0), tzinfo=OSLO)
-
-
-def _week_of(shift: Row) -> tuple[int, date]:
-    return shift["group_id"], week_start(oslo_day(shift["starts_at"]))
