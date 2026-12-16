@@ -187,6 +187,8 @@ class WeekPlanningMixin(BoardMixin):
         placement = await self.repository.placement(placement_id)
         if placement is None or placement["shift_id"] != shift["id"]:
             raise NotFoundError("Placement", placement_id)
+        if await self.repository.place(target_place_id) is None:
+            raise NotFoundError("Place", target_place_id)
         moved = {placement["volunteer_id"]}
         if exchange:
             moved |= {

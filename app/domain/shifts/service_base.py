@@ -129,7 +129,10 @@ class ShiftsServiceBase:
         if place is None:
             raise NotFoundError("Place", place_id)
         shift = await self.repository.shift(place["shift_id"], lock=lock)
-        if shift is None:
+        if lock:
+            # Someone may have removed it before the shift was locked.
+            place = await self.repository.place(place_id)
+        if shift is None or place is None:
             raise NotFoundError("Place", place_id)
         return place, shift
 
@@ -138,7 +141,10 @@ class ShiftsServiceBase:
         if placement is None:
             raise NotFoundError("Placement", placement_id)
         shift = await self.repository.shift(placement["shift_id"], lock=lock)
-        if shift is None:
+        if lock:
+            # Someone may have moved or removed them before the shift was locked.
+            placement = await self.repository.placement(placement_id)
+        if shift is None or placement is None or placement["shift_id"] != shift["id"]:
             raise NotFoundError("Placement", placement_id)
         return placement, shift
 

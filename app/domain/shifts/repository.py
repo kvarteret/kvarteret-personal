@@ -265,7 +265,9 @@ class ShiftsRepository(SqlAlchemyRepository):
     async def shift(self, shift_id: int, *, lock: bool = False) -> Row | None:
         stmt = select(*_SHIFT_COLUMNS).select_from(_SHIFT_FROM).where(shifts.c.id == shift_id)
         if lock:
-            stmt = stmt.with_for_update(of=shifts)
+            # FOR NO KEY UPDATE: changes to the shift wait for each other, but saving a wish for it
+            # doesn't, since a wish only needs the shift to exist.
+            stmt = stmt.with_for_update(of=shifts, key_share=True)
         return await self.fetch_first_mapping(stmt)
 
     async def shifts_between(
