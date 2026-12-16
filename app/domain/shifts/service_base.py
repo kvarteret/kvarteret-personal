@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 
 from app.domain.qualifications.tables import PlaceKind
 from app.domain.shifts.errors import (
@@ -214,9 +214,12 @@ class ShiftsServiceBase:
         )
 
     async def get_volunteer_access(self, volunteer_id: int, actor: Actor) -> list[GroupRef]:
+        """The volunteer's own bars, now or next semester: someone whose verv starts in spring
+        sees January's shifts in December. This semester's verv count for the next one too."""
         self._require_self(actor, volunteer_id)
         tree = await self._tree()
-        groups = await self._own_groups(volunteer_id, self._today())
+        next_semester = _semester_start(_semester_start(self._today()).date() + timedelta(days=200))
+        groups = await self._own_groups(volunteer_id, next_semester.date())
         return sorted((GroupRef(g, tree[g][1]) for g in groups), key=lambda g: g.name.casefold())
 
     async def _request_groups(self, volunteer_id: int, day: date) -> set[int]:
