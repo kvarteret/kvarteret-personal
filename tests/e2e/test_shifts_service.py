@@ -599,3 +599,55 @@ async def test_free_places_without_an_end_reach_every_published_week(session) ->
 
     # The week of 18 January is not published, so it has no free places.
     assert sorted({row.starts_at.date() for row in free}) == [FRIDAY, date(2027, 4, 16)]
+
+
+async def test_free_places_load_nothing_for_weeks_that_are_not_published(session, monkeypatch) -> None:
+    """Shifts are made for a whole semester ahead, and few of the weeks are published."""
+    service = _service()
+    await _setup_stjernesalen(service)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    places = await _places(service)
+    loaded: list[list[int]] = []
+    places_of = service.repository.places
+
+    async def record(shift_ids):
+        loaded.append(list(shift_ids))
+        return await places_of(shift_ids)
+
+    monkeypatch.setattr(service.repository, "places", record)
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    free = await service.list_free_places(KARI, WEEK, None, kari)
+
+    assert {row.shift_id for row in free} == {places["shift"]}
+    assert loaded == [[places["shift"]]]
+
+
+async def test_each_week_counts_requests_from_its_own_publishing(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    next_week = date(2027, 1, 18)
+    first = (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0].shift_id
+    second = (await service.get_week(STJERNESALEN, next_week, ADMIN)).shifts[0].shift_id
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    async def requested() -> set[int]:
+        free = await service.list_free_places(KARI, WEEK, None, kari)
+        return {row.shift_id for row in free if row.requested}
+
+    async def on_the_board(week: date) -> list[int]:
+        return (await service.get_week(STJERNESALEN, week, ADMIN)).shifts[0].requested_by
+
+    # One answer for both shifts, while only the first week is published.
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    want = [(first, WishAnswer.WANT), (second, WishAnswer.WANT)]
+    await service.set_wishes(KARI, want, kari)
+    await service.publish_week(STJERNESALEN, next_week, ADMIN)
+    assert await requested() == {first}
+    assert (await on_the_board(WEEK), await on_the_board(next_week)) == ([KARI], [])
+
+    # Back to draft and published again: the answer is kept, as a wish from the planning.
+    await service.unpublish_week(STJERNESALEN, WEEK, ADMIN)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    assert await requested() == set()
+    assert await on_the_board(WEEK) == []

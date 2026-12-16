@@ -170,7 +170,7 @@ class WeekPlanningMixin(BoardMixin):
             self.repository,
             [shift] if shift["id"] == target_shift["id"] else [shift, target_shift],
             {placement["volunteer_id"]},
-            today=oslo_day(self._clock()),
+            today=self._today(),
         )
         now = self._clock()
         others = [
@@ -276,7 +276,7 @@ class WeekPlanningMixin(BoardMixin):
     ) -> WeekStatus:
         await self._require_leader(actor, group_id)
         monday = week_start(week)
-        if oslo_day(self._clock()) >= monday:
+        if self._today() >= monday:
             raise WeekStartedError()
         return await self._set_state(group_id, monday, WeekState.DRAFT, expected_version)
 
@@ -304,7 +304,7 @@ class WeekPlanningMixin(BoardMixin):
             raise WeekPublishedError()
         source_shifts = await self.repository.shifts_between({group_id}, *week_bounds(source))
         target_shifts = await self.repository.shifts_between({group_id}, *week_bounds(target))
-        source_facts = await Facts.load(self.repository, source_shifts, set(), today=oslo_day(self._clock()))
+        source_facts = await Facts.load(self.repository, source_shifts, set(), today=self._today())
         by_key = {
             (s["template_id"], oslo_day(s["starts_at"]).weekday()): s
             for s in target_shifts
