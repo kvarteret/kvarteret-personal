@@ -179,7 +179,9 @@ async def test_someone_from_another_bar_in_the_pool_can_be_placed(session) -> No
 
     pool = await service.get_pool(STJERNESALEN, WEEK, ADMIN)
     assert [m.name for m in pool][-1] == "Ola N"  # other bars last
-    assert next(m for m in pool if m.volunteer_id == OLA).shifts_this_week == 1
+    ola = next(m for m in pool if m.volunteer_id == OLA)
+    assert ola.shifts_this_week == 1
+    assert ola.member_of_name == "Grøndahls"
 
 
 async def test_missing_course_refuses_unless_a_leader_overrides(session) -> None:

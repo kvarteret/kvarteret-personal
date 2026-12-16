@@ -2989,6 +2989,10 @@
             "title": "Member Of",
             "type": "integer"
           },
+          "member_of_name": {
+            "title": "Member Of Name",
+            "type": "string"
+          },
           "minutes_this_week": {
             "title": "Minutes This Week",
             "type": "integer"
@@ -3077,6 +3081,7 @@
           "volunteer_id",
           "name",
           "member_of",
+          "member_of_name",
           "qualifications",
           "shifts_this_week",
           "shifts_this_month",
