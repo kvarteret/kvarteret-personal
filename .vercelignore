@@ -17,3 +17,7 @@ tests
 *.pyc
 *.pyo
 *.pyd
+
+# Avoid the static builder installing the app with its system Python.
+# The Python function uses pyproject.toml and uv.lock.
+/requirements.txt
