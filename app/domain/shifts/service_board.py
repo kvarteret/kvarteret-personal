@@ -11,7 +11,9 @@ from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
     NoLongerAllowedWarning,
     NotPermittedError,
+    Severity,
     ShiftWarning,
+    severity,
 )
 from app.domain.shifts.facts import (
     Facts,
@@ -28,7 +30,9 @@ from app.domain.shifts.models import (
     PlaceView,
     PoolMember,
     ShiftView,
+    Suggestion,
     TrainingProgress,
+    TrialInfo,
     Week,
 )
 from app.domain.shifts.repository import Row
@@ -39,8 +43,14 @@ from app.domain.shifts.rules import (
     week_bounds,
     week_start,
 )
+from app.domain.shifts.suggest import (
+    EnginePlace,
+    EngineVolunteer,
+    Preference,
+    solve_placements,
+)
 from app.domain.shifts.tables import WeekState, WishAnswer
-from app.domain.shifts.service_base import ShiftsServiceBase, _count_wishes, _minutes, _answer_status
+from app.domain.shifts.service_base import ShiftsServiceBase, _count_wishes, _minutes, _answer_status, _semester_start
 
 
 class BoardMixin(ShiftsServiceBase):
@@ -185,6 +195,7 @@ class BoardMixin(ShiftsServiceBase):
             if q["group_id"] in chain and q["status"] == QualificationStatus.IN_TRAINING.value
         ]
         finished = await self._finished_training_shifts(in_training)
+        trials = await self._trial_info(members, facts)
         result = []
         for volunteer_id, row in members.items():
             own = [p for p in month_rows if p["volunteer_id"] == volunteer_id and not p["absent"]]
@@ -227,9 +238,42 @@ class BoardMixin(ShiftsServiceBase):
                     wishes=wishes,
                     week_off=week_off,
                     week_note=week_row.get("note"),
+                    trial=trials.get(volunteer_id),
+                    missing_courses=list(
+                        facts.missing_courses(
+                            volunteer_id, {"group_id": group_id, "starts_at": starts}
+                        )
+                    ),
                 )
             )
-        return sorted(result, key=lambda m: (m.member_of != group_id, m.name.casefold()))
+        # People on trial first: a leader must give them a trial shift.
+        return sorted(
+            result,
+            key=lambda m: (m.trial is None, m.member_of != group_id, m.name.casefold()),
+        )
+
+    async def _trial_info(self, members: dict[int, Row], facts: Facts) -> dict[int, TrialInfo]:
+        """For pool members on trial: when the trial ends and whether they have a trial shift."""
+        on_trial = {v: facts.trials[v][0] for v in members if facts.trials.get(v)}
+        if not on_trial:
+            return {}
+        since = min(t["trial_started_at"] or t["trial_ends_at"] for t in on_trial.values())
+        until = max(t["trial_ends_at"] for t in on_trial.values())
+        rows = await self.repository.volunteer_placements(
+            set(on_trial), since - timedelta(days=1), until + timedelta(days=1)
+        )
+        return {
+            volunteer_id: TrialInfo(
+                ends_on=oslo_day(trial["trial_ends_at"]),
+                has_trial_shift=any(
+                    p["volunteer_id"] == volunteer_id
+                    and not p["absent"]
+                    and p["starts_at"] >= (trial["trial_started_at"] or since)
+                    for p in rows
+                ),
+            )
+            for volunteer_id, trial in on_trial.items()
+        }
 
     async def _finished_training_shifts(self, in_training: list[Row]) -> dict[tuple[int, str], int]:
         """Finished shifts per volunteer and place kind, since their training started, in the
@@ -262,3 +306,109 @@ class BoardMixin(ShiftsServiceBase):
         if not await self._leads_volunteer(actor, volunteer_id, monday):
             raise NotPermittedError("Only a leader of the volunteer may agree a week off.")
         await self.repository.set_volunteer_week(volunteer_id, monday, actor.auth_user_id, off=off)
+
+    # Suggesting
+
+    async def suggest_placements(self, group_id: int, week: date, actor: Actor) -> list[Suggestion]:
+        """Who the engine suggests for the week's free places. Nothing is placed: the leader
+        accepts or discards each suggestion.
+
+        A pair is offered only when the rules allow it without a red warning, and only to
+        volunteers who answered want or can. Nobody gets more than one shift that week, counting
+        what they already have, or two the same day. People on trial are left out: a leader picks
+        their trial shift.
+        """
+        await self._require_leader(actor, group_id)
+        await self._require_enabled(group_id)
+        monday = week_start(week)
+        shift_rows, members, facts = await self._load_week(group_id, monday)
+        now = self._clock()
+        open_shifts = {
+            s["id"]: s for s in shift_rows if not s["cancelled"] and s["starts_at"] > now
+        }
+        free = [
+            (place_id, place)
+            for place_id, place in facts.places.items()
+            if place["shift_id"] in open_shifts
+            and not any(p["place_id"] == place_id and not p["absent"] for p in facts.placements)
+        ]
+        # Only the bar's own people: a leader may place someone from another bar by hand, but
+        # the engine never suggests them.
+        own_groups = descendants(group_id, facts.tree)
+        candidates = sorted(
+            v
+            for v, row in members.items()
+            if row["group_id"] in own_groups and not facts.trials.get(v)
+        )
+        week_starts, week_ends = week_bounds(monday)
+        # Shifts this semester before the week, planned ones included, so a week planned ahead
+        # (even in the next semester) still spreads shifts fairly.
+        so_far = Counter(
+            p["volunteer_id"]
+            for p in await self.repository.volunteer_placements(
+                set(candidates), _semester_start(monday), week_starts
+            )
+            if not p["absent"]
+        )
+        this_week = Counter(
+            p["volunteer_id"]
+            for p in facts.nearby
+            if not p["absent"] and week_starts <= p["starts_at"] < week_ends
+        )
+        places: list[EnginePlace] = []
+        allowed: set[tuple[int, int]] = set()
+        wishes: dict[tuple[int, int], Preference] = {}
+        for place_id, place in free:
+            shift = open_shifts[place["shift_id"]]
+            kind = PlaceKind(place["place_kind"])
+            places.append(
+                EnginePlace(
+                    place_id,
+                    shift["id"],
+                    oslo_day(shift["starts_at"]),
+                    priority=1 if kind is PlaceKind.SKIFTLEDER else 0,
+                )
+            )
+            for volunteer_id in candidates:
+                answer = None if facts.week_off(volunteer_id, shift) else facts.wish(volunteer_id, shift)
+                if answer not in (WishAnswer.WANT, WishAnswer.CAN):
+                    continue
+                # A training shift as skiftleder is set up by a leader, with an approved
+                # skiftleder beside them; the engine never suggests one.
+                if kind is PlaceKind.SKIFTLEDER and (
+                    facts.qualification(volunteer_id, shift, kind)
+                    is QualificationStatus.IN_TRAINING
+                ):
+                    continue
+                check = check_placement(
+                    facts.placement_facts(
+                        place_id=place_id, volunteer_id=volunteer_id, by_leader=True, now=now
+                    )
+                )
+                if check.refusals or any(
+                    severity(w) is Severity.PROBLEM for w in check.warnings
+                ):
+                    continue
+                allowed.add((place_id, volunteer_id))
+                wishes[(shift["id"], volunteer_id)] = Preference(answer.value)
+        volunteers = [
+            EngineVolunteer(
+                volunteer_id,
+                capacity=max(0, 1 - this_week[volunteer_id]),
+                shifts_so_far=so_far[volunteer_id],
+            )
+            for volunteer_id in candidates
+        ]
+        result = []
+        for place_id, volunteer_id in solve_placements(places, volunteers, allowed, wishes):
+            shift_id = facts.places[place_id]["shift_id"]
+            result.append(
+                Suggestion(
+                    place_id,
+                    shift_id,
+                    volunteer_id,
+                    WishAnswer(wishes[(shift_id, volunteer_id)].value),
+                    so_far[volunteer_id],
+                )
+            )
+        return result

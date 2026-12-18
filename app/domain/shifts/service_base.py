@@ -7,8 +7,9 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 
+from app.domain.qualifications.tables import PlaceKind
 from app.domain.shifts.errors import (
     GroupNotEnabledError,
     NotFoundError,
@@ -35,6 +36,7 @@ from app.domain.shifts.models import (
 )
 from app.domain.shifts.repository import Row, ShiftsRepository
 from app.domain.shifts.rules import (
+    OSLO,
     TimeSpan,
     coverage_warnings,
     week_start,
@@ -141,9 +143,10 @@ class ShiftsServiceBase:
         *,
         by_leader: bool,
         expected_version: int | None = None,
-    ) -> None:
+    ) -> int:
         """Locks the shift's week, refuses if it changed since ``expected_version``, and counts
-        the change. A leader's change to a published week is marked "changed after publish"."""
+        the change. A leader's change to a published week is marked "changed after publish".
+        Returns the week's new version, for the leader to send with the next change."""
         group_id, monday = shift["group_id"], week_start(oslo_day(shift["starts_at"]))
         row = await self.repository.lock_week(group_id, monday)
         if expected_version is not None and row["version"] != expected_version:
@@ -151,6 +154,8 @@ class ShiftsServiceBase:
         await self.repository.bump_week(
             group_id, monday, actor.auth_user_id if by_leader else None
         )
+        # The week is locked until the request ends, so nobody else counts in between.
+        return row["version"] + 1
 
     # Reading
 
@@ -167,11 +172,52 @@ class ShiftsServiceBase:
             key=lambda g: g.name.casefold(),
         )
 
+    async def leader_home_groups(self, actor: Actor) -> set[int]:
+        """The groups where the leader has a verv this semester, so the board opens on their own
+        bar. Empty when their account has no volunteer profile or no verv."""
+        if actor.auth_user_id is None:
+            return set()
+        volunteer_id = actor.volunteer_id or await self.repository.volunteer_of_account(
+            actor.auth_user_id
+        )
+        if volunteer_id is None:
+            return set()
+        return await self.repository.member_group_ids(
+            volunteer_id, semester_of(oslo_day(self._clock()))
+        )
+
     async def get_volunteer_access(self, volunteer_id: int, actor: Actor) -> list[GroupRef]:
         self._require_self(actor, volunteer_id)
         tree = await self._tree()
         groups = await self._own_groups(volunteer_id, oslo_day(self._clock()))
         return sorted((GroupRef(g, tree[g][1]) for g in groups), key=lambda g: g.name.casefold())
+
+    async def _request_groups(self, volunteer_id: int, day: date) -> set[int]:
+        """Enabled groups where the volunteer may ask for a shift in a published week: their own
+        bars, and every other bar whose pool they are in. Someone on trial stays in their own
+        bar; a leader may still place them elsewhere."""
+        own = await self._own_groups(volunteer_id, day)
+        if await self.repository.trials({volunteer_id}):
+            return own
+        tree = await self._tree()
+        member_of = await self.repository.member_group_ids(volunteer_id, semester_of(day))
+        pooled = {
+            row["group_id"]
+            for row in await self.repository.enabled_settings()
+            if descendants(row["pool_group_id"] or row["group_id"], tree) & member_of
+        }
+        return own | pooled
+
+    @staticmethod
+    def _may_ask(facts: Facts, volunteer_id: int, shift: Row) -> bool:
+        """Whether the volunteer has a qualification, or a trial, for at least one place kind on
+        the shift. So nobody asks for a kitchen shift without being a kokk."""
+        kinds = {
+            PlaceKind(place["place_kind"])
+            for place in facts.places.values()
+            if place["shift_id"] == shift["id"]
+        }
+        return any(facts.qualification(volunteer_id, shift, kind) is not None for kind in kinds)
 
     async def _require_own_group(self, volunteer_id: int, shift: Row) -> None:
         """Volunteers act only on shifts in their own groups; leaders may place anyone."""
@@ -180,7 +226,9 @@ class ShiftsServiceBase:
         ):
             raise NotPermittedError("The shift is not in the volunteer's group.")
 
-    async def _result(self, placement_id: int, warnings: list[ShiftWarning]) -> PlacementResult:
+    async def _result(
+        self, placement_id: int, warnings: list[ShiftWarning], week_version: int
+    ) -> PlacementResult:
         placement, shift = await self._placement_and_shift(placement_id)
         facts = await self._facts(shift)
         return PlacementResult(
@@ -192,9 +240,21 @@ class ShiftsServiceBase:
                 placement["arrives_at"],
                 placement["leaves_at"],
                 placement["absent"],
+                week_version=week_version,
             ),
             warnings + self._coverage(facts, shift["id"]),
         )
+
+    async def week_version_of_shift(self, shift_id: int, actor: Actor) -> int:
+        """The current version of the shift's week, for a change that returns something else."""
+        shift = await self.repository.shift(shift_id)
+        if shift is None:
+            raise NotFoundError("Shift", shift_id)
+        await self._require_leader(actor, shift["group_id"])
+        row = await self.repository.week_row(
+            shift["group_id"], week_start(oslo_day(shift["starts_at"]))
+        )
+        return (row or {}).get("version", 0)
 
 
 def _check_open(shift: Row) -> None:
@@ -222,6 +282,13 @@ def _answer_status(answered: int, shifts: int, week_off: bool) -> AnswerStatus:
     if week_off or (shifts and answered >= shifts):
         return AnswerStatus.DONE
     return AnswerStatus.STARTED if answered else AnswerStatus.NOT_ANSWERED
+
+
+def _semester_start(day: date) -> datetime:
+    """1 January for spring, 1 July for autumn, the start of counting shifts so far."""
+    code = semester_of(day)
+    start = date(code // 10, 1 if code % 10 == 1 else 7, 1)
+    return datetime.combine(start, time(0), tzinfo=OSLO)
 
 
 def _week_of(shift: Row) -> tuple[int, date]:

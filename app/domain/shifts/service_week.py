@@ -112,7 +112,7 @@ class WeekPlanningMixin(BoardMixin):
                 raise ConfirmationRequiredError(check.refusals)
             fixed = [r for r in check.refusals if not isinstance(r, CONFIRMABLE)]
             raise (fixed if by_leader and fixed else check.refusals)[0]
-        await self._touch_week(
+        version = await self._touch_week(
             shift, actor, by_leader=by_leader, expected_version=expected_version
         )
         # An absent holder stays responsible until someone takes the place, and is then removed.
@@ -131,15 +131,19 @@ class WeekPlanningMixin(BoardMixin):
         if not by_leader:
             # Taking the place yourself replaces an earlier "cannot".
             await self.repository.set_wish(volunteer_id, shift["id"], WishAnswer.WANT.value)
-        return await self._result(placement_id, check.warnings)
+        return await self._result(placement_id, check.warnings, version)
 
     async def remove_placement(
         self, placement_id: int, actor: Actor, *, expected_version: int | None = None
-    ) -> None:
+    ) -> int:
+        """Returns the week's new version."""
         _placement, shift = await self._placement_and_shift(placement_id, lock=True)
         await self._require_leader(actor, shift["group_id"])
-        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        version = await self._touch_week(
+            shift, actor, by_leader=True, expected_version=expected_version
+        )
         await self.repository.delete_placements([placement_id])
+        return version
 
     async def move_placement(
         self,
@@ -197,7 +201,10 @@ class WeekPlanningMixin(BoardMixin):
             if not fixed:
                 raise ConfirmationRequiredError(refusals)
             raise fixed[0]
-        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        # The version is the moved placement's own week, the one the leader is looking at.
+        version = await self._touch_week(
+            shift, actor, by_leader=True, expected_version=expected_version
+        )
         if _week_of(target_shift) != _week_of(shift):
             await self._touch_week(target_shift, actor, by_leader=True)
         if swap is not None:
@@ -208,7 +215,7 @@ class WeekPlanningMixin(BoardMixin):
         await self.repository.update_placement(
             placement_id, place_id=target_place_id, arrives_at=None, leaves_at=None
         )
-        return await self._result(placement_id, check.warnings)
+        return await self._result(placement_id, check.warnings, version)
 
     async def set_placement_times(
         self,
@@ -242,38 +249,41 @@ class WeekPlanningMixin(BoardMixin):
         ]
         if time_refusals:
             raise time_refusals[0]
-        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        version = await self._touch_week(
+            shift, actor, by_leader=True, expected_version=expected_version
+        )
         await self.repository.update_placement(
             placement_id, arrives_at=arrives_at, leaves_at=leaves_at
         )
-        return await self._result(placement_id, check.warnings)
+        return await self._result(placement_id, check.warnings, version)
 
     async def publish_week(
         self, group_id: int, week: date, actor: Actor, *, expected_version: int | None = None
-    ) -> WeekState:
+    ) -> WeekStatus:
         await self._require_leader(actor, group_id)
         await self._require_enabled(group_id)
-        await self._set_state(group_id, week_start(week), WeekState.PUBLISHED, expected_version)
-        return WeekState.PUBLISHED
+        return await self._set_state(
+            group_id, week_start(week), WeekState.PUBLISHED, expected_version
+        )
 
     async def unpublish_week(
         self, group_id: int, week: date, actor: Actor, *, expected_version: int | None = None
-    ) -> WeekState:
+    ) -> WeekStatus:
         await self._require_leader(actor, group_id)
         monday = week_start(week)
         if oslo_day(self._clock()) >= monday:
             raise WeekStartedError()
-        await self._set_state(group_id, monday, WeekState.DRAFT, expected_version)
-        return WeekState.DRAFT
+        return await self._set_state(group_id, monday, WeekState.DRAFT, expected_version)
 
     async def _set_state(
         self, group_id: int, monday: date, state: WeekState, expected_version: int | None
-    ) -> None:
+    ) -> WeekStatus:
         row = await self.repository.lock_week(group_id, monday)
         if expected_version is not None and row["version"] != expected_version:
             raise WeekChangedError(row["version"])
         await self.repository.set_week_state(group_id, monday, state.value)
         await self.repository.bump_week(group_id, monday, None)
+        return WeekStatus(monday, state, changed_after_publish=False, version=row["version"] + 1)
 
     async def copy_week(self, group_id: int, from_week: date, to_week: date, actor: Actor) -> Week:
         """Copies who works where from one week to the matching shifts of another draft week.
@@ -341,7 +351,8 @@ class WeekPlanningMixin(BoardMixin):
 
     async def remove_place(
         self, place_id: int, actor: Actor, *, expected_version: int | None = None
-    ) -> None:
+    ) -> int:
+        """Returns the week's new version."""
         _place, shift = await self._shift_of_place(place_id, lock=True)
         await self._require_leader(actor, shift["group_id"])
         _check_open(shift)
@@ -349,15 +360,22 @@ class WeekPlanningMixin(BoardMixin):
         if any(p["place_id"] == place_id and not p["absent"] for p in facts.placements):
             raise PlaceTakenError()
         check_place_count(sum(1 for p in facts.places.values() if p["shift_id"] == shift["id"]) - 1)
-        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        version = await self._touch_week(
+            shift, actor, by_leader=True, expected_version=expected_version
+        )
         await self.repository.delete_place(place_id)
+        return version
 
     async def cancel_shift(
         self, shift_id: int, actor: Actor, *, expected_version: int | None = None
-    ) -> None:
+    ) -> int:
+        """Returns the week's new version."""
         shift = await self.repository.shift(shift_id, lock=True)
         if shift is None:
             raise NotFoundError("Shift", shift_id)
         await self._require_leader(actor, shift["group_id"])
-        await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
+        version = await self._touch_week(
+            shift, actor, by_leader=True, expected_version=expected_version
+        )
         await self.repository.cancel_shift(shift_id)
+        return version
