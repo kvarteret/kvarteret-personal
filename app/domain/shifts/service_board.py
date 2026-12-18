@@ -22,7 +22,7 @@ from app.domain.shifts.facts import (
     descendants,
     full_name,
     oslo_day,
-    semester_of,
+    verv_semesters,
     span_of,
 )
 from app.domain.shifts.models import (
@@ -63,12 +63,7 @@ class BoardMixin(ShiftsServiceBase):
         pool = await self._build_pool(group_id, monday, shift_rows, members, facts)
         now = self._clock()
         row = await self.repository.week_row(group_id, monday) or {}
-        asked: dict[int, list[int]] = {}
-        if row.get("state") == WeekState.PUBLISHED and row.get("published_at"):
-            for r in await self.repository.requests(
-                [s["id"] for s in shift_rows], row["published_at"]
-            ):
-                asked.setdefault(r["shift_id"], []).append(r["volunteer_id"])
+        asked = await self._requests(shift_rows, {(group_id, monday): row})
         views = []
         for shift in shift_rows:
             places, holders = [], []
@@ -82,8 +77,11 @@ class BoardMixin(ShiftsServiceBase):
                         continue
                     placement_views.append(self._placement_view(facts, shift, p, now))
                     status = facts.qualification(p["volunteer_id"], shift, kind)
-                    if not p["absent"] and status is not None:
-                        approved, trains = facts.approved_and_trains(p["volunteer_id"], shift)
+                    approved, trains = facts.approved_and_trains(p["volunteer_id"], shift)
+                    # An approved skiftleder counts on any place, also one they aren't qualified for.
+                    if not p["absent"] and (
+                        status is not None or PlaceKind.SKIFTLEDER in approved
+                    ):
                         holders.append(Holder(kind, status, approved, trains))
                 places.append(PlaceView(place_id, kind, place["position"], placement_views))
             views.append(
@@ -97,9 +95,12 @@ class BoardMixin(ShiftsServiceBase):
                     cancelled=shift["cancelled"],
                     places=places,
                     wish_counts=_count_wishes(shift["id"], pool),
-                    warnings=shift_warnings(shift["id"], holders) + self._coverage(facts, shift["id"]),
+                    # Nobody works a cancelled shift, so there is nothing to warn about.
+                    warnings=[]
+                    if shift["cancelled"]
+                    else shift_warnings(shift["id"], holders) + self._coverage(facts, shift["id"]),
                     requested_by=sorted(
-                        set(asked.get(shift["id"], []))
+                        asked.get(shift["id"], set())
                         - {
                             p["volunteer_id"]
                             for p in facts.placements
@@ -121,21 +122,21 @@ class BoardMixin(ShiftsServiceBase):
     def _placement_view(self, facts: Facts, shift: Row, p: Row, now: datetime) -> PlacementView:
         """One person on the board, with what the rules say about them now. Refusals become
         ``NoLongerAllowedWarning``: the placement stays, and the leader sees it must be fixed."""
-        check = check_placement(
-            facts.placement_facts(
-                place_id=p["place_id"],
-                volunteer_id=p["volunteer_id"],
-                by_leader=True,
-                now=now,
-                span=span_of(shift, p),
-                # Compared with everyone else, not with this placement itself.
-                ignore={p["id"]},
-            ),
-            override=True,
-        )
-        warnings: list[ShiftWarning] = list(check.warnings)
+        warnings: list[ShiftWarning] = []
         if not shift["cancelled"]:
-            warnings += [
+            check = check_placement(
+                facts.placement_facts(
+                    place_id=p["place_id"],
+                    volunteer_id=p["volunteer_id"],
+                    by_leader=True,
+                    now=now,
+                    span=span_of(shift, p),
+                    # Compared with everyone else, not with this placement itself.
+                    ignore={p["id"]},
+                ),
+                override=True,
+            )
+            warnings = check.warnings + [
                 NoLongerAllowedWarning(p["place_id"], p["volunteer_id"], refusal)
                 for refusal in check.refusals
             ]
@@ -154,6 +155,7 @@ class BoardMixin(ShiftsServiceBase):
 
     async def get_pool(self, group_id: int, week: date, actor: Actor) -> list[PoolMember]:
         await self._require_leader(actor, group_id)
+        await self._require_enabled(group_id)
         monday = week_start(week)
         shift_rows, members, facts = await self._load_week(group_id, monday)
         return await self._build_pool(group_id, monday, shift_rows, members, facts)
@@ -166,12 +168,20 @@ class BoardMixin(ShiftsServiceBase):
         settings = await self.repository.settings(group_id) or {}
         pool_groups = descendants(settings.get("pool_group_id") or group_id, tree)
         members: dict[int, Row] = {}
-        for row in await self.repository.members(pool_groups, semester_of(monday)):
+        for row in await self.repository.members(
+            pool_groups, verv_semesters(monday, self._today())
+        ):
             # Their own group first, when they have a verv there.
             if row["id"] not in members or row["group_id"] == group_id:
                 members[row["id"]] = row
         shift_rows = await self.repository.shifts_between({group_id}, *week_bounds(monday))
-        facts = await Facts.load(self.repository, shift_rows, set(members))
+        facts = await Facts.load(
+            self.repository,
+            shift_rows,
+            set(members),
+            today=self._today(),
+            board=(group_id, monday),
+        )
         return shift_rows, members, facts
 
     async def _build_pool(
@@ -198,6 +208,8 @@ class BoardMixin(ShiftsServiceBase):
         ]
         finished = await self._finished_training_shifts(in_training)
         trials = await self._trial_info(members, facts)
+        # Volunteers aren't asked about a cancelled shift, so it isn't missing an answer.
+        open_shifts = {s["id"] for s in shift_rows if not s["cancelled"]}
         result = []
         for volunteer_id, row in members.items():
             own = [p for p in month_rows if p["volunteer_id"] == volunteer_id and not p["absent"]]
@@ -220,6 +232,7 @@ class BoardMixin(ShiftsServiceBase):
                     volunteer_id=volunteer_id,
                     name=full_name(row),
                     member_of=row["group_id"],
+                    member_of_name=facts.tree[row["group_id"]][1],
                     qualifications=qualifications,
                     shifts_this_week=len(this_week),
                     shifts_this_month=sum(
@@ -227,7 +240,9 @@ class BoardMixin(ShiftsServiceBase):
                     ),
                     minutes_this_week=sum(_minutes(p) for p in this_week),
                     busy_days=sorted({oslo_day(p["starts_at"]) for p in this_week}),
-                    answer_status=_answer_status(len(wishes), len(shift_rows), week_off),
+                    answer_status=_answer_status(
+                        len(wishes.keys() & open_shifts), len(open_shifts), week_off
+                    ),
                     training=[
                         TrainingProgress(
                             PlaceKind(q["place_kind"]),
@@ -248,6 +263,16 @@ class BoardMixin(ShiftsServiceBase):
                     ),
                     trains=sorted(
                         facts.approved_and_trains(volunteer_id, {"group_id": group_id})[1],
+                        key=lambda kind: kind.value,
+                    ),
+                    approved_above=sorted(
+                        {
+                            PlaceKind(q["place_kind"])
+                            for q in facts.qualifications
+                            if q["volunteer_id"] == volunteer_id
+                            and q["group_id"] in chain - {group_id}
+                            and q["status"] == QualificationStatus.APPROVED.value
+                        },
                         key=lambda kind: kind.value,
                     ),
                 )
@@ -367,7 +392,24 @@ class BoardMixin(ShiftsServiceBase):
             answer = None if facts.week_off(volunteer_id, shift) else facts.wish(volunteer_id, shift)
             return answer if answer in (WishAnswer.WANT, WishAnswer.CAN) else None
 
+        def reported_absent(volunteer_id: int, shift: Row) -> bool:
+            """They said they cannot come to this shift, or to one at the same time."""
+            return any(
+                p["volunteer_id"] == volunteer_id and p["absent"] and p["shift_id"] == shift["id"]
+                for p in facts.placements
+            ) or any(
+                p["volunteer_id"] == volunteer_id
+                and p["absent"]
+                and p["starts_at"] < shift["ends_at"]
+                and shift["starts_at"] < p["ends_at"]
+                for p in facts.nearby
+            )
+
         def fits(place_id: int, volunteer_id: int) -> bool:
+            # Someone off sick is never suggested for the place they left, nor for another shift
+            # at the same time.
+            if reported_absent(volunteer_id, open_shifts[facts.places[place_id]["shift_id"]]):
+                return False
             check = check_placement(
                 facts.placement_facts(
                     place_id=place_id, volunteer_id=volunteer_id, by_leader=True, now=now

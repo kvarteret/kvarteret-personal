@@ -1,7 +1,8 @@
 """Synthetic Skiftlista data for the local development database.
 
 Builds on the synthetic seed's Skjenkegruppen: Stjernesalen, Kjøkkenet, Grøndahls and Halvtimen as
-subgroups with their verv and made-up members, venues (Halvtimen 20+), Brannvernkurs required on
+subgroups with their verv and made-up members, and Skjenkegruppen itself as in the groups proposal
+(board verv only, the ordinary members in the bars), venues (Halvtimen 20+), Brannvernkurs required on
 Skjenkegruppen (a leader may override it), qualifications, the bars' weekly templates, and shifts
 for ten weeks with Christmas closed from 19 December to 4 January, across the new semester.
 
@@ -40,7 +41,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import delete, insert, select, update
 
 from app.auth.dev_auth import dev_auth_user_id
 from app.config import Settings
@@ -73,6 +74,7 @@ from seed_synthetic import DEV_ADMIN_EMAIL, FIRST_NAMES, LAST_NAMES
 from seed_target import CONFIRM_ENV, SeedRefused, check_database_target, ensure_only_fake_people
 
 WEEKS = 10
+SKJENKE_TIER = 3
 PAST_WEEKS = 4
 SL, SK, KOKK = PlaceKind.SKIFTLEDER, PlaceKind.SKJENKER, PlaceKind.KOKK
 CALM_BAR = "Stjernesalen"
@@ -117,7 +119,7 @@ BARS = (
     ),
     Bar(
         "Halvtimen", "Halvtimen-skjenker", SK, skiftledere=3, members=5, in_training=1, min_age=20,
-        templates=(("Åpningsskift", (4, 5), time(20, 30), time(3, 30), (SL, SK, SK)),),
+        templates=(("Skift", (4, 5), time(20, 30), time(3, 30), (SL, SK, SK)),),
     ),
 )
 
@@ -133,10 +135,11 @@ async def seed_shifts(database_url: str) -> None:
     admin = Actor(auth_user_id=dev_auth_user_id(DEV_ADMIN_EMAIL), is_admin=True)
     try:
         async with session_scope(runtime) as session:
-            await ensure_only_fake_people(session)
+            # First: nothing is written then, so a developer's own test person is no problem.
             if await session.scalar(select(shift_templates.c.id).limit(1)) is not None:
                 print("Skiftlista data already seeded; skipping.")
                 return
+            await ensure_only_fake_people(session)
             skjenke_id = await session.scalar(
                 select(groups.c.id).where(groups.c.name == "Skjenkegruppen")
             )
@@ -171,6 +174,11 @@ async def seed_shifts(database_url: str) -> None:
 async def _insert_structure(session, rng, skjenke_id, semesters, today) -> dict[str, dict]:
     """Subgroups, verv, venues, members and courses: other modules' fake data, inserted directly."""
     now = datetime.now(UTC)
+    await _skjenke_board_only(session, skjenke_id)
+    # Everyone in Skjenkegruppen, bars and kitchen too, is on rabattrinn 3.
+    await session.execute(
+        update(groups).where(groups.c.id == skjenke_id).values(discount_tier=SKJENKE_TIER)
+    )
     plan: dict[str, dict] = {}
     for bar in BARS:
         group_id = await session.scalar(
@@ -181,6 +189,7 @@ async def _insert_structure(session, rng, skjenke_id, semesters, today) -> dict[
                 is_active=True,
                 active_through_semester=20991,
                 parent_group_id=skjenke_id,
+                discount_tier=SKJENKE_TIER,
                 created_at=now,
             )
             .returning(groups.c.id)
@@ -250,32 +259,61 @@ async def _insert_structure(session, rng, skjenke_id, semesters, today) -> dict[
     return plan
 
 
+async def _skjenke_board_only(session, skjenke_id: int) -> None:
+    """Skjenkegruppen as in the groups proposal: its ordinary members sit in the bars, so it keeps
+    board verv only. The synthetic seed gives every group Frivillig, Skiftleder and Gruppeleder;
+    the first two go with their made-up members, and Gruppeleder becomes Leder."""
+    generic = list(
+        await session.scalars(
+            select(assignment_roles.c.id).where(
+                assignment_roles.c.group_id == skjenke_id,
+                assignment_roles.c.name.in_(["Frivillig", "Skiftleder"]),
+            )
+        )
+    )
+    if generic:
+        await session.execute(delete(role_assignments).where(role_assignments.c.role_id.in_(generic)))
+        await session.execute(delete(assignment_roles).where(assignment_roles.c.id.in_(generic)))
+    await session.execute(
+        update(assignment_roles)
+        .where(assignment_roles.c.group_id == skjenke_id, assignment_roles.c.name == "Gruppeleder")
+        .values(name="Leder")
+    )
+
+
 async def _courses(session, plan, skjenke_id, semester, now) -> None:
     """Brannvernkurs required on Skjenkegruppen; a leader confirms it when placing someone without
-    it. Everyone has both courses
-    except the last member in each group (missing) and the one before (brannkurs expired)."""
-    brannkurs = await session.scalar(select(courses.c.id).where(courses.c.name == "Brannvernkurs"))
+    it. Everyone has it except the last member in each group (missing) and the one before
+    (expired). Nobody here gets Skjenkekurs: that is for people from outside Skjenke who stand in
+    a bar, and these are all in Skjenke."""
+    # The base seed makes Skjenkekurs a requirement for all of Skjenkegruppen; members don't need it.
     skjenkekurs = await session.scalar(select(courses.c.id).where(courses.c.name == "Skjenkekurs"))
+    if skjenkekurs is not None:
+        await session.execute(
+            delete(group_course_requirements).where(
+                group_course_requirements.c.group_id == skjenke_id,
+                group_course_requirements.c.course_id == skjenkekurs,
+            )
+        )
+    brannkurs = await session.scalar(select(courses.c.id).where(courses.c.name == "Brannvernkurs"))
     if brannkurs is not None:
         await session.execute(
             insert(group_course_requirements).values(group_id=skjenke_id, course_id=brannkurs)
         )
+    if brannkurs is None:
+        return
     expired = semester - 20  # two years ago: four semesters, so no longer valid
     for details in plan.values():
         people = details["people"]
         for volunteer_id in people[:-1]:
-            for course_id in (brannkurs, skjenkekurs):
-                if course_id is None:
-                    continue
-                taken = expired if (volunteer_id == people[-2] and course_id == brannkurs) else semester
-                await session.execute(
-                    insert(course_completions).values(
-                        volunteer_id=volunteer_id,
-                        course_id=course_id,
-                        completed_semester=taken,
-                        created_at=now,
-                    )
+            await session.execute(
+                insert(course_completions).values(
+                    volunteer_id=volunteer_id,
+                    course_id=brannkurs,
+                    completed_semester=expired if volunteer_id == people[-2] else semester,
+                    created_at=now,
                 )
+            )
 
 
 async def _qualifications(plan, skjenke_id, admin: Actor) -> None:

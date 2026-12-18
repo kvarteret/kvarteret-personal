@@ -2655,6 +2655,16 @@
             "title": "Title",
             "type": "string"
           },
+          "training": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OwnTrainingOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "venue": {
             "title": "Venue",
             "type": "string"
@@ -2701,6 +2711,32 @@
           "takes_trainees"
         ],
         "title": "OwnQualificationOut",
+        "type": "object"
+      },
+      "OwnTrainingOut": {
+        "additionalProperties": false,
+        "properties": {
+          "people": {
+            "items": {
+              "$ref": "#/components/schemas/TrainingPartnerOut"
+            },
+            "title": "People",
+            "type": "array"
+          },
+          "role": {
+            "enum": [
+              "trainer",
+              "trainee"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "people"
+        ],
+        "title": "OwnTrainingOut",
         "type": "object"
       },
       "PlaceIn": {
@@ -2941,6 +2977,13 @@
           "answer_status": {
             "$ref": "#/components/schemas/AnswerStatus"
           },
+          "approved_above": {
+            "items": {
+              "$ref": "#/components/schemas/PlaceKind"
+            },
+            "title": "Approved Above",
+            "type": "array"
+          },
           "busy_days": {
             "items": {
               "format": "date",
@@ -2952,6 +2995,10 @@
           "member_of": {
             "title": "Member Of",
             "type": "integer"
+          },
+          "member_of_name": {
+            "title": "Member Of Name",
+            "type": "string"
           },
           "minutes_this_week": {
             "title": "Minutes This Week",
@@ -3041,6 +3088,7 @@
           "volunteer_id",
           "name",
           "member_of",
+          "member_of_name",
           "qualifications",
           "shifts_this_week",
           "shifts_this_month",
@@ -3053,7 +3101,8 @@
           "week_note",
           "trial",
           "missing_courses",
-          "trains"
+          "trains",
+          "approved_above"
         ],
         "title": "PoolMemberOut",
         "type": "object"
@@ -3457,6 +3506,24 @@
           "ready"
         ],
         "title": "TrainingOut",
+        "type": "object"
+      },
+      "TrainingPartnerOut": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "place_kind": {
+            "$ref": "#/components/schemas/PlaceKind"
+          }
+        },
+        "required": [
+          "name",
+          "place_kind"
+        ],
+        "title": "TrainingPartnerOut",
         "type": "object"
       },
       "TrialOut": {
@@ -5071,7 +5138,7 @@
     },
     "/api/v1/mobile-card/shifts/free-places": {
       "get": {
-        "description": "Places nobody holds in published weeks of the volunteer's groups, from ``first`` (default\ntoday) to ``last`` (default two weeks on), at most 62 days. One row per shift and place\nkind, with how many are free and whether the volunteer may take one.",
+        "description": "Places nobody holds in published weeks of the volunteer's groups, from ``first`` (default\ntoday) to ``last`` (default: no end, since only published weeks have free places). One row\nper shift and place kind, with how many are free and whether the volunteer may take one.",
         "operationId": "listFreeShiftPlaces",
         "parameters": [
           {
@@ -5657,7 +5724,7 @@
     },
     "/api/v1/mobile-card/shifts/places/{place_id}/placement": {
       "post": {
-        "description": "Take a free place in a published week. The volunteer's answer for the shift becomes want.",
+        "description": "Take a free place in a published week. The volunteer's answer for the shift becomes\ncan, unless it already was want.",
         "operationId": "takeShiftPlace",
         "parameters": [
           {
@@ -7638,6 +7705,22 @@
               "title": "Week",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
           }
         ],
         "requestBody": {
@@ -8191,6 +8274,22 @@
               "title": "Placement Id",
               "type": "integer"
             }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
           }
         ],
         "responses": {
@@ -8263,6 +8362,22 @@
             "schema": {
               "title": "Placement Id",
               "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
             }
           }
         ],

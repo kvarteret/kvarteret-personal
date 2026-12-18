@@ -12,9 +12,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import reset_request_session, set_request_session
-from app.domain.qualifications.tables import PlaceKind
+from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
     ConfirmationRequiredError,
+    GroupNotEnabledError,
     NotQualifiedWarning,
     PrerequisiteOverriddenWarning,
     InvalidInputError,
@@ -32,6 +33,7 @@ from app.domain.shifts.models import Actor, GroupSettings, Template
 from app.domain.shifts.repository import ShiftsRepository
 from app.domain.shifts.rules import OSLO
 from app.domain.shifts.service import ShiftsService
+from app.domain.shifts.service_week import _copied_times
 from app.domain.shifts.tables import WeekState, WishAnswer
 from tests.e2e.conftest import requires_e2e_database
 
@@ -177,7 +179,9 @@ async def test_someone_from_another_bar_in_the_pool_can_be_placed(session) -> No
 
     pool = await service.get_pool(STJERNESALEN, WEEK, ADMIN)
     assert [m.name for m in pool][-1] == "Ola N"  # other bars last
-    assert next(m for m in pool if m.volunteer_id == OLA).shifts_this_week == 1
+    ola = next(m for m in pool if m.volunteer_id == OLA)
+    assert ola.shifts_this_week == 1
+    assert ola.member_of_name == "Grøndahls"
 
 
 async def test_missing_course_refuses_unless_a_leader_overrides(session) -> None:
@@ -194,7 +198,7 @@ async def test_missing_course_refuses_unless_a_leader_overrides(session) -> None
     assert PrerequisiteOverriddenWarning(places["skjenker1"], SARA, BRANNKURS) in result.warnings
 
 
-async def test_volunteers_take_places_only_in_published_weeks_and_their_wish_becomes_want(
+async def test_volunteers_take_places_only_in_published_weeks_and_their_wish_becomes_can(
     session,
 ) -> None:
     service = _service()
@@ -215,7 +219,7 @@ async def test_volunteers_take_places_only_in_published_weeks_and_their_wish_bec
 
     pool = await service.get_pool(STJERNESALEN, WEEK, ADMIN)
     assert next(m for m in pool if m.volunteer_id == KARI).wishes == {
-        places["shift"]: WishAnswer.WANT
+        places["shift"]: WishAnswer.CAN
     }
     with pytest.raises(NotPermittedError):
         await service.place_volunteer(places["skjenker2"], OLA, kari)
@@ -344,6 +348,29 @@ async def test_a_shift_elsewhere_at_the_same_time_is_refused(session) -> None:
         await service.place_volunteer(grondahls.shifts[0].places[1].place_id, OLA, ADMIN)
 
 
+async def test_reported_absence_still_blocks_a_shift_one_picks_at_the_same_time(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    await service.save_template(
+        Template(None, STJERNESALEN, 1, "Sen kveld", 4, time(22), time(2), True,
+                 [PlaceKind.SKIFTLEDER, PlaceKind.SKJENKER]),
+        ADMIN,
+    )
+    await service.generate_shifts(STJERNESALEN, WEEK, FRIDAY, ADMIN)
+    places = await _places(service)
+    kari = await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+    await service.report_absence(kari.placement.placement_id, Actor(None, volunteer_id=KARI))
+    week = await service.get_week(STJERNESALEN, WEEK, ADMIN)
+    late = next(s for s in week.shifts if s.title == "Sen kveld").places[1].place_id
+
+    # Kari still answers for her absent shift until someone takes it.
+    mine = await service.check_placement(late, KARI, Actor(None, volunteer_id=KARI))
+    assert OverlappingShiftError in [type(r) for r in mine.refusals]
+    # A leader may still place her there.
+    theirs = await service.check_placement(late, KARI, ADMIN)
+    assert OverlappingShiftError not in [type(r) for r in theirs.refusals]
+
+
 async def test_an_absent_holder_is_replaced_when_someone_takes_the_place(session) -> None:
     service = _service()
     await _setup_stjernesalen(service)
@@ -423,6 +450,51 @@ async def test_only_a_leader_of_the_volunteers_own_bar_agrees_a_week_off(session
 
     pool = await service.get_pool(STJERNESALEN, WEEK, ADMIN)
     assert next(m for m in pool if m.volunteer_id == KARI).week_off is True
+
+
+async def _leader_of(session, group_id: int) -> Actor:
+    leader = Actor(auth_user_id=uuid4())
+    await session.execute(
+        text("INSERT INTO public.group_admin_memberships (group_id, auth_user_id, created_at) VALUES (:g, :u, now())"),
+        {"g": group_id, "u": leader.auth_user_id},
+    )
+    return leader
+
+
+async def test_only_someone_who_leads_a_group_may_use_it_as_a_pool(session) -> None:
+    service = _service()
+    bar_leader = await _leader_of(session, GRONDAHLS)
+    skjenke_leader = await _leader_of(session, SKJENKE)
+
+    with pytest.raises(NotPermittedError):
+        await service.save_group_settings(GroupSettings(GRONDAHLS, True, SKJENKE), bar_leader)
+    assert (await service.get_group_settings(GRONDAHLS, bar_leader)).enabled is False
+
+    # Their own group is theirs to use, and whoever leads the group above may choose that one.
+    await service.save_group_settings(GroupSettings(GRONDAHLS, True, GRONDAHLS), bar_leader)
+    await service.save_group_settings(GroupSettings(GRONDAHLS, True, SKJENKE), skjenke_leader)
+    assert (await service.get_group_settings(GRONDAHLS, bar_leader)).pool_group_id == SKJENKE
+
+
+async def test_a_bars_leader_saves_other_settings_and_keeps_the_pool(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    bar_leader = await _leader_of(session, STJERNESALEN)
+
+    await service.save_group_settings(GroupSettings(STJERNESALEN, True, SKJENKE, 5), bar_leader)
+    saved = await service.get_group_settings(STJERNESALEN, bar_leader)
+    assert (saved.pool_group_id, saved.training_shifts_needed) == (SKJENKE, 5)
+
+    # Once changed to their own group, the wider pool is not theirs to take back.
+    await service.save_group_settings(GroupSettings(STJERNESALEN, True, None, 5), bar_leader)
+    with pytest.raises(NotPermittedError):
+        await service.save_group_settings(GroupSettings(STJERNESALEN, True, SKJENKE, 5), bar_leader)
+
+
+async def test_a_group_that_does_not_use_skiftlista_has_no_pool(session) -> None:
+    service = _service()
+    with pytest.raises(GroupNotEnabledError):
+        await service.get_pool(GRONDAHLS, WEEK, ADMIN)
 
 
 async def test_a_leader_of_another_group_is_refused_before_learning_if_a_group_exists(
@@ -522,3 +594,569 @@ async def test_changing_a_published_week_is_marked_until_it_is_published_again(s
     ]
     await service.publish_week(STJERNESALEN, WEEK, ADMIN)
     assert (await service.get_week(STJERNESALEN, WEEK, ADMIN)).changed_after_publish_at is None
+
+
+async def test_planning_ahead_a_verv_this_semester_counts_for_the_next(session) -> None:
+    """In December the spring verv are often not registered yet: an autumn verv still counts for
+    January, until January comes."""
+    nora = 14
+    await session.execute(text("""
+        INSERT INTO public.volunteer_records (id, first_name, last_name, gender, birth_date, created_at)
+        VALUES (14, 'Nora', 'A', 'U', '2000-01-01', now())
+    """))
+    await session.execute(text("""
+        INSERT INTO public.role_assignments (volunteer_id, group_id, role_id, semester, contract_signed)
+        VALUES (14, 2, 1, 20262, true)
+    """))
+    await session.execute(text("""
+        INSERT INTO public.volunteer_qualifications (volunteer_id, group_id, place_kind, status)
+        VALUES (14, 1, 'skjenker', 'approved')
+    """))
+    await session.execute(text(
+        "INSERT INTO public.course_completions (volunteer_id, course_id, completed_semester) "
+        "VALUES (14, 1, 20262)"
+    ))
+    december = ShiftsService(
+        ShiftsRepository(), clock=lambda: datetime(2026, 12, 14, 12, 0, tzinfo=OSLO)
+    )
+    await _setup_stjernesalen(december)
+    places = await _places(december)
+    actor = Actor(auth_user_id=uuid4(), volunteer_id=nora)
+
+    wishes = await december.list_wishes(nora, date(2027, 1, 1), actor)
+    assert places["shift"] in {w.shift_id for w in wishes}
+    pool = await december.get_pool(STJERNESALEN, WEEK, ADMIN)
+    assert nora in {m.volunteer_id for m in pool}
+    checked = await december.check_placement(places["skjenker1"], nora, ADMIN)
+    assert checked.refusals == []
+
+    january = _service()
+    assert await january.list_wishes(nora, date(2027, 1, 1), actor) == []
+    assert nora not in {m.volunteer_id for m in await january.get_pool(STJERNESALEN, WEEK, ADMIN)}
+
+
+async def test_free_places_without_an_end_reach_every_published_week(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    spring = date(2027, 4, 12)
+    await service.generate_shifts(STJERNESALEN, spring, date(2027, 4, 18), ADMIN)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    await service.publish_week(STJERNESALEN, spring, ADMIN)
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    free = await service.list_free_places(KARI, WEEK, None, kari)
+
+    # The week of 18 January is not published, so it has no free places.
+    assert sorted({row.starts_at.date() for row in free}) == [FRIDAY, date(2027, 4, 16)]
+
+
+async def test_free_places_load_nothing_for_weeks_that_are_not_published(session, monkeypatch) -> None:
+    """Shifts are made for a whole semester ahead, and few of the weeks are published."""
+    service = _service()
+    await _setup_stjernesalen(service)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    places = await _places(service)
+    loaded: list[list[int]] = []
+    places_of = service.repository.places
+
+    async def record(shift_ids):
+        loaded.append(list(shift_ids))
+        return await places_of(shift_ids)
+
+    monkeypatch.setattr(service.repository, "places", record)
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    free = await service.list_free_places(KARI, WEEK, None, kari)
+
+    assert {row.shift_id for row in free} == {places["shift"]}
+    assert loaded == [[places["shift"]]]
+
+
+async def test_each_week_counts_requests_from_its_own_publishing(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    next_week = date(2027, 1, 18)
+    first = (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0].shift_id
+    second = (await service.get_week(STJERNESALEN, next_week, ADMIN)).shifts[0].shift_id
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    async def requested() -> set[int]:
+        free = await service.list_free_places(KARI, WEEK, None, kari)
+        return {row.shift_id for row in free if row.requested}
+
+    async def on_the_board(week: date) -> list[int]:
+        return (await service.get_week(STJERNESALEN, week, ADMIN)).shifts[0].requested_by
+
+    # One answer for both shifts, while only the first week is published.
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    want = [(first, WishAnswer.WANT), (second, WishAnswer.WANT)]
+    await service.set_wishes(KARI, want, kari)
+    await service.publish_week(STJERNESALEN, next_week, ADMIN)
+    assert await requested() == {first}
+    assert (await on_the_board(WEEK), await on_the_board(next_week)) == ([KARI], [])
+
+    # Back to draft and published again: the answer is kept, as a wish from the planning.
+    await service.unpublish_week(STJERNESALEN, WEEK, ADMIN)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    assert await requested() == set()
+    assert await on_the_board(WEEK) == []
+
+
+async def _absent(service: ShiftsService, place_id: int, volunteer_id: int) -> int:
+    """Someone placed by a leader who has reported absence. Returns the placement."""
+    placed = await service.place_volunteer(place_id, volunteer_id, ADMIN)
+    placement_id = placed.placement.placement_id
+    await service.report_absence(placement_id, Actor(uuid4(), volunteer_id=volunteer_id))
+    return placement_id
+
+
+async def _on_place(service: ShiftsService, place_id: int, week: date = WEEK) -> list[int]:
+    board = await service.get_week(STJERNESALEN, week, ADMIN)
+    return [
+        p.volunteer_id
+        for shift in board.shifts
+        for place in shift.places
+        if place.place_id == place_id
+        for p in place.placements
+    ]
+
+
+async def test_moving_someone_to_an_absent_persons_place_removes_the_absent_one(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    await _absent(service, places["skjenker1"], KARI)
+    ola = await service.place_volunteer(places["skjenker2"], OLA, ADMIN)
+
+    await service.move_placement(ola.placement.placement_id, places["skjenker1"], ADMIN)
+
+    assert await _on_place(service, places["skjenker1"]) == [OLA]
+
+
+async def test_a_swap_removes_the_absent_ones_on_both_places(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    first = await _places(service)
+    next_week = date(2027, 1, 18)
+    second = (await service.get_week(STJERNESALEN, next_week, ADMIN)).shifts[0].places[1].place_id
+    repository = ShiftsRepository()
+    ola = await service.place_volunteer(first["skjenker1"], OLA, ADMIN)
+    await service.place_volunteer(second, EVEN, ADMIN, override=True)
+    # Absent people left on both places.
+    for place_id, volunteer_id in ((first["skjenker1"], KARI), (second, SARA)):
+        placement_id = await repository.insert_placement(place_id, volunteer_id, None)
+        await repository.update_placement(placement_id, absent=True)
+
+    await service.move_placement(
+        ola.placement.placement_id, second, ADMIN, exchange=True, override=True
+    )
+
+    assert await _on_place(service, second, next_week) == [OLA]
+    assert await _on_place(service, first["skjenker1"]) == [EVEN]
+
+
+async def test_moving_an_absent_person_takes_nobodys_place(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    await _absent(service, places["skjenker1"], KARI)
+    ola = await _absent(service, places["skjenker2"], OLA)
+
+    await service.move_placement(ola, places["skjenker1"], ADMIN)
+
+    assert sorted(await _on_place(service, places["skjenker1"])) == [KARI, OLA]
+
+
+async def test_copying_a_week_replaces_an_absent_person(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    next_week = date(2027, 1, 18)
+    target = (await service.get_week(STJERNESALEN, next_week, ADMIN)).shifts[0].places[1].place_id
+    await service.place_volunteer(places["skjenker1"], OLA, ADMIN)
+    await _absent(service, target, KARI)
+
+    await service.copy_week(STJERNESALEN, WEEK, next_week, ADMIN)
+
+    assert await _on_place(service, target, next_week) == [OLA]
+
+
+async def test_absence_is_not_withdrawn_once_someone_has_the_place(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    friday = (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0]
+    kari = Actor(uuid4(), volunteer_id=KARI)
+    early = await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+    await service.set_placement_times(
+        early.placement.placement_id, friday.starts_at, at(15, 23), ADMIN
+    )
+    await service.report_absence(early.placement.placement_id, kari)
+    # Ola has the rest of the evening, then also Kari's part.
+    ola = await ShiftsRepository().insert_placement(places["skjenker1"], OLA, None)
+    await service.set_placement_times(ola, at(15, 23), friday.ends_at, ADMIN)
+    await service.withdraw_absence(early.placement.placement_id, kari)
+    await service.report_absence(early.placement.placement_id, kari)
+    await service.set_placement_times(ola, None, None, ADMIN)
+
+    with pytest.raises(PlaceTakenError):
+        await service.withdraw_absence(early.placement.placement_id, kari)
+
+
+@pytest.mark.parametrize("published", [True, False])
+async def test_absence_is_not_withdrawn_while_on_another_shift(session, published) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    await service.save_group_settings(GroupSettings(GRONDAHLS, True, SKJENKE), ADMIN)
+    await service.save_template(
+        Template(None, GRONDAHLS, 1, "Kveld", 4, time(20), time(2), True,
+                 [PlaceKind.SKIFTLEDER, PlaceKind.SKJENKER]),
+        ADMIN,
+    )
+    await service.generate_shifts(GRONDAHLS, WEEK, FRIDAY, ADMIN)
+    other = (await service.get_week(GRONDAHLS, WEEK, ADMIN)).shifts[0]
+    if published:
+        await service.publish_week(GRONDAHLS, WEEK, ADMIN)
+    placement_id = await _absent(service, (await _places(service))["skjenker1"], KARI)
+    moved = await service.place_volunteer(other.places[1].place_id, KARI, ADMIN)
+    kari = Actor(uuid4(), volunteer_id=KARI)
+
+    with pytest.raises(OverlappingShiftError) as refused:
+        await service.withdraw_absence(placement_id, kari)
+    assert refused.value.shift_id == other.shift_id
+    # The app explains a shift Kari can't see yet.
+    assert refused.value.unpublished is not published
+    with pytest.raises(OverlappingShiftError):
+        await service.withdraw_absence(placement_id, ADMIN)
+
+    await service.remove_placement(moved.placement.placement_id, ADMIN)
+    assert (await service.withdraw_absence(placement_id, kari)).absent is False
+
+
+async def test_absence_is_withdrawn_even_if_a_course_is_missing_now(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    placement_id = await _absent(service, (await _places(service))["skjenker1"], KARI)
+    await session.execute(text("DELETE FROM public.course_completions"))
+
+    kari = Actor(uuid4(), volunteer_id=KARI)
+    assert (await service.withdraw_absence(placement_id, kari)).absent is False
+
+
+async def _asked(service: ShiftsService, volunteer_id: int) -> tuple[list[int], bool]:
+    """Who the board shows as asking for the shift, and what the volunteer's own app says."""
+    board = (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0].requested_by
+    free = await service.list_free_places(
+        volunteer_id, WEEK, date(2027, 1, 17), Actor(uuid4(), volunteer_id=volunteer_id)
+    )
+    return board, any(row.requested for row in free)
+
+
+async def test_taking_a_place_is_not_asking_for_the_shift(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    kari = Actor(uuid4(), volunteer_id=KARI)
+    await service.set_wishes(KARI, [(places["shift"], WishAnswer.CANNOT)], kari)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    taken = await service.place_volunteer(places["skjenker1"], KARI, kari)
+    board = (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0]
+
+    await service.report_absence(taken.placement.placement_id, kari)
+    assert await _asked(service, KARI) == ([], False)
+    await service.withdraw_absence(taken.placement.placement_id, kari)
+    await service.remove_placement(taken.placement.placement_id, ADMIN)
+    assert await _asked(service, KARI) == ([], False)
+    # The earlier "cannot" was replaced when Kari took the place.
+    assert board.places[1].placements[0].wish is WishAnswer.CAN
+
+
+async def test_someone_who_asked_and_was_removed_still_asks_but_not_after_absence(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    kari = Actor(uuid4(), volunteer_id=KARI)
+    await service.set_wishes(KARI, [(places["shift"], WishAnswer.WANT)], kari)
+
+    placed = await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+    await service.remove_placement(placed.placement.placement_id, ADMIN)
+    assert await _asked(service, KARI) == ([KARI], True)
+
+    # Asked, then took the place: still their own request.
+    taken = await service.place_volunteer(places["skjenker1"], KARI, kari)
+    await service.remove_placement(taken.placement.placement_id, ADMIN)
+    assert await _asked(service, KARI) == ([KARI], True)
+
+    # Reporting absence answers it: they can't after all, also once someone has the place.
+    await _absent(service, places["skjenker1"], KARI)
+    assert await _asked(service, KARI) == ([], False)
+    await service.place_volunteer(places["skjenker1"], OLA, ADMIN)
+    assert await _asked(service, KARI) == ([], False)
+
+
+async def test_a_cancelled_shift_has_no_warnings_and_needs_no_answer(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    # Two shifts that week: Friday's, and one the day before that is cancelled.
+    cancelled = await session.scalar(text("""
+        INSERT INTO public.shifts (group_id, venue_id, title, starts_at, ends_at)
+        VALUES (2, 1, 'Ekstra', '2027-01-14 20:00+01', '2027-01-15 02:00+01') RETURNING id
+    """))
+    place = await session.scalar(text(
+        "INSERT INTO public.shift_places (shift_id, place_kind, position) "
+        "VALUES (:shift, 'skiftleder', 0) RETURNING id"
+    ), {"shift": cancelled})
+    # Not qualified: red on a shift that is on.
+    await service.place_volunteer(place, KARI, ADMIN, override=True)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    await session.execute(text(
+        "INSERT INTO public.shift_wishes (volunteer_id, shift_id, answer) VALUES (12, :shift, 'can')"
+    ), {"shift": places["shift"]})
+
+    async def board():
+        week = await service.get_week(STJERNESALEN, WEEK, ADMIN)
+        shift = next(s for s in week.shifts if s.shift_id == cancelled)
+        pool = await service.get_pool(STJERNESALEN, WEEK, ADMIN)
+        even = next(m for m in pool if m.volunteer_id == EVEN)
+        return shift.warnings + shift.places[0].placements[0].warnings, even.answer_status.value
+
+    warnings, answered = await board()
+    assert warnings and answered == "started"
+
+    await service.cancel_shift(cancelled, ADMIN)
+
+    assert await board() == ([], "done")
+
+
+async def test_absence_a_leader_reports_marks_a_published_week_as_changed(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    placed = await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+    placement_id = placed.placement.placement_id
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    async def changed() -> bool:
+        week = await service.get_week(STJERNESALEN, WEEK, ADMIN)
+        return week.changed_after_publish_at is not None
+
+    await service.report_absence(placement_id, kari)
+    await service.withdraw_absence(placement_id, kari)
+    assert not await changed()
+
+    await service.report_absence(placement_id, ADMIN)
+    assert await changed()
+
+
+NEXT_WEEK = date(2027, 1, 18)
+
+
+async def _next(service: ShiftsService):
+    return (await service.get_week(STJERNESALEN, NEXT_WEEK, ADMIN)).shifts[0]
+
+
+def _who(shift) -> list[tuple[str, list[str]]]:
+    return [(p.place_kind.value, [x.name for x in p.placements]) for p in shift.places]
+
+
+async def test_copying_finds_a_free_place_when_the_places_do_not_line_up(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+    await service.place_volunteer(places["skjenker2"], OLA, ADMIN)
+    # Someone already has the first skjenker place next week, and the leader added one.
+    target = await _next(service)
+    await service.place_volunteer(target.places[1].place_id, SARA, ADMIN, override=True)
+    await service.add_place(places["shift"], PlaceKind.SKJENKER, ADMIN)
+
+    await service.copy_week(STJERNESALEN, WEEK, NEXT_WEEK, ADMIN)
+
+    assert _who(await _next(service)) == [
+        ("skiftleder", []), ("skjenker", ["Sara H"]), ("skjenker", ["Kari B"]),
+        ("skjenker", ["Ola N"]),
+    ]
+
+
+async def test_copying_keeps_when_people_arrive_and_leave(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    # Two people share the place, one after the other.
+    for volunteer, arrives, leaves in ((KARI, None, at(15, 23)), (OLA, at(15, 23), at(16, 1))):
+        placed = await service.place_volunteer(places["skjenker1"], volunteer, ADMIN) if (
+            volunteer == KARI
+        ) else await service.place_volunteer(places["skjenker2"], volunteer, ADMIN)
+        await service.set_placement_times(placed.placement.placement_id, arrives, leaves, ADMIN)
+    await session.execute(text(
+        "UPDATE public.shift_placements SET place_id = :place WHERE volunteer_id = :ola"
+    ), {"place": places["skjenker1"], "ola": OLA})
+
+    await service.copy_week(STJERNESALEN, WEEK, NEXT_WEEK, ADMIN)
+
+    shared = (await _next(service)).places[1].placements
+    assert [(p.name, p.arrives_at, p.leaves_at) for p in shared] == [
+        ("Kari B", None, at(22, 23)), ("Ola N", at(22, 23), at(23, 1)),
+    ]
+
+
+async def test_copied_times_follow_the_clock_and_the_new_hours() -> None:
+    def shift(day, start, end):
+        return {
+            "starts_at": datetime(2027, 3, day, start, tzinfo=OSLO),
+            "ends_at": datetime(2027, 3, day + (end < start), end, tzinfo=OSLO),
+        }
+
+    def moment(day, hour):
+        return datetime(2027, 3, day, hour, tzinfo=OSLO)
+
+    friday, after_clock_change = shift(26, 20, 3), shift(29, 20, 3)
+    late = {"arrives_at": moment(26, 21), "leaves_at": None}
+    # 21:00 in winter time is 21:00 in summer time too.
+    assert _copied_times(late, friday, after_clock_change) == (moment(29, 21), None)
+    # The new shift starts later, or ends before they would come.
+    assert _copied_times(late, friday, shift(29, 22, 3)) == (None, None)
+    assert _copied_times(late, friday, shift(29, 12, 18)) == (None, None)
+
+
+async def test_copying_keeps_the_number_of_places(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    await service.add_place(places["shift"], PlaceKind.SKJENKER, ADMIN)
+    await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+
+    await service.copy_week(STJERNESALEN, WEEK, NEXT_WEEK, ADMIN)
+    assert [kind for kind, _ in _who(await _next(service))] == ["skiftleder"] + ["skjenker"] * 3
+
+    # Fewer again: only places nobody is on go, and Ola keeps the one they have.
+    free = [p for p in (await _first(service)).places if not p.placements]
+    for place in [p for p in free if p.place_kind is PlaceKind.SKJENKER]:
+        await service.remove_place(place.place_id, ADMIN)
+    assert len((await _first(service)).places) == 2
+    last = (await _next(service)).places[3].place_id
+    await service.place_volunteer(last, OLA, ADMIN)
+
+    await service.copy_week(STJERNESALEN, WEEK, NEXT_WEEK, ADMIN)
+
+    assert _who(await _next(service)) == [
+        ("skiftleder", []), ("skjenker", ["Kari B"]), ("skjenker", ["Ola N"]),
+    ]
+
+
+async def _first(service: ShiftsService):
+    return (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0]
+
+
+async def test_in_december_a_spring_verv_shows_januarys_free_places(session) -> None:
+    # Kari's verv is for spring 2027 only.
+    december = ShiftsService(
+        ShiftsRepository(), clock=lambda: datetime(2026, 12, 14, 12, 0, tzinfo=OSLO)
+    )
+    await _setup_stjernesalen(december)
+    await december.generate_shifts(STJERNESALEN, date(2026, 12, 18), date(2026, 12, 18), ADMIN)
+    await december.publish_week(STJERNESALEN, date(2026, 12, 18), ADMIN)
+    await december.publish_week(STJERNESALEN, WEEK, ADMIN)
+    places = await _places(december)
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    assert [g.group_id for g in await december.get_volunteer_access(KARI, kari)] == [STJERNESALEN]
+    free = await december.list_free_places(KARI, date(2026, 12, 14), None, kari)
+
+    # Not December's shift: the verv doesn't count yet then.
+    assert {f.starts_at.date() for f in free} == {FRIDAY}
+    assert next(f for f in free if f.place_kind is PlaceKind.SKJENKER).action == "take"
+    await december.place_volunteer(places["skjenker1"], KARI, kari)
+
+
+async def test_an_autumn_verv_shows_free_places_this_semester_and_the_next(session) -> None:
+    await session.execute(text(
+        "UPDATE public.role_assignments SET semester = 20262 WHERE volunteer_id = 10"
+    ))
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+
+    async def days(now: datetime) -> set[date]:
+        service = ShiftsService(ShiftsRepository(), clock=lambda: now)
+        free = await service.list_free_places(KARI, now.date(), None, kari)
+        return {f.starts_at.date() for f in free}
+
+    december = datetime(2026, 12, 14, 12, 0, tzinfo=OSLO)
+    service = ShiftsService(ShiftsRepository(), clock=lambda: december)
+    await _setup_stjernesalen(service)
+    await service.generate_shifts(STJERNESALEN, date(2026, 12, 18), date(2026, 12, 18), ADMIN)
+    await service.publish_week(STJERNESALEN, date(2026, 12, 18), ADMIN)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+
+    assert await days(december) == {date(2026, 12, 18), FRIDAY}
+    # In January it no longer counts.
+    assert await days(NOW) == set()
+
+
+async def test_the_pool_says_what_is_approved_in_a_group_above(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    await session.execute(text("DELETE FROM public.volunteer_qualifications"))
+    # Kari is approved above, Ola here, Even in both, Sara is only in training above.
+    await session.execute(text("""
+        INSERT INTO public.volunteer_qualifications (volunteer_id, group_id, place_kind, status)
+        VALUES (10, 1, 'skjenker', 'approved'), (11, 2, 'skjenker', 'approved'),
+               (12, 1, 'skjenker', 'approved'), (12, 2, 'skjenker', 'approved'),
+               (13, 1, 'skjenker', 'in_training')
+    """))
+
+    pool = await service.get_pool(STJERNESALEN, WEEK, ADMIN)
+
+    above = {m.volunteer_id: m.approved_above for m in pool}
+    assert above[KARI] == above[EVEN] == [PlaceKind.SKJENKER]
+    assert above[OLA] == above[SARA] == []
+
+
+async def test_the_pool_is_the_same_in_a_week_without_shifts(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    # Shifts are only made for the first two weeks.
+    empty_week = date(2027, 2, 1)
+    await session.execute(text("DELETE FROM public.volunteer_qualifications"))
+    # Kari is approved here and Ola above. Even is skiftleder here and trains skjenkere. Sara is
+    # in training, and has no Brannkurs.
+    await session.execute(text("""
+        INSERT INTO public.volunteer_qualifications (volunteer_id, group_id, place_kind, status)
+        VALUES (10, 2, 'skjenker', 'approved'), (11, 1, 'skjenker', 'approved'),
+               (12, 2, 'skiftleder', 'approved'), (12, 2, 'skjenker', 'approved'),
+               (13, 2, 'skjenker', 'in_training')
+    """))
+
+    assert (await service.get_week(STJERNESALEN, empty_week, ADMIN)).shifts == []
+    pool = {m.volunteer_id: m for m in await service.get_pool(STJERNESALEN, empty_week, ADMIN)}
+
+    skjenker, skiftleder = PlaceKind.SKJENKER, PlaceKind.SKIFTLEDER
+    assert pool[KARI].qualifications == {skjenker: QualificationStatus.APPROVED}
+    assert pool[KARI].approved_above == []
+    assert pool[OLA].approved_above == [skjenker]
+    assert pool[EVEN].trains == [skiftleder, skjenker]
+    assert pool[SARA].qualifications == {skjenker: QualificationStatus.IN_TRAINING}
+    assert [(t.place_kind, t.done, t.required) for t in pool[SARA].training] == [(skjenker, 0, 3)]
+    assert [c.course_id for c in pool[SARA].missing_courses] == [BRANNKURS]
+    # What doesn't depend on the shifts is as in a week that has them.
+    for member in await service.get_pool(STJERNESALEN, WEEK, ADMIN):
+        same = pool[member.volunteer_id]
+        assert same.qualifications == member.qualifications
+        assert same.approved_above == member.approved_above
+        assert same.trains == member.trains
+        assert same.training == member.training
+        assert same.missing_courses == member.missing_courses
+
+
+async def test_a_week_off_shows_in_a_week_without_shifts(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    empty_week = date(2027, 2, 1)
+    await service.set_week_off(KARI, empty_week, True, ADMIN)
+
+    pool = {m.volunteer_id: m for m in await service.get_pool(STJERNESALEN, empty_week, ADMIN)}
+
+    assert pool[KARI].week_off is True
+    assert pool[EVEN].week_off is False

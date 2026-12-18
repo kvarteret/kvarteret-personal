@@ -156,7 +156,7 @@ def check_placement(facts: PlacementFacts, *, override: bool = False) -> Check:
     monday = week_start(facts.span.day())
     if any(week_start(s.day()) == monday for s in others):
         check.warnings.append(MultipleShiftsInWeekWarning(facts.volunteer_id, monday))
-    # Taking the place yourself replaces a "cannot" (the service sets the answer to "want").
+    # Taking the place yourself replaces a "cannot" (the service sets the answer to "can").
     if facts.by_leader and (facts.week_off or facts.wish is WishAnswer.CANNOT):
         check.warnings.append(
             WishedCannotWarning(facts.place_id, facts.volunteer_id, week_off=facts.week_off)
@@ -228,11 +228,12 @@ def _semester_index(code: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class Holder:
-    """Someone on a shift: the place they hold and their status for it, the place kinds they are
-    approved for, and the place kinds they take training shifts for."""
+    """Someone on a shift: the place they hold and their status for it (None when a leader placed
+    an approved skiftleder on a place they aren't qualified for), the place kinds they are approved
+    for, and the place kinds they take training shifts for."""
 
     place_kind: PlaceKind
-    status: QualificationStatus
+    status: QualificationStatus | None
     approved: frozenset[PlaceKind] = frozenset()
     trains: frozenset[PlaceKind] = frozenset()
 

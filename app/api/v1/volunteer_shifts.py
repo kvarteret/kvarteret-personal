@@ -10,7 +10,7 @@ warnings are codes with data (see ``shifts_responses``); the app shows the text.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
@@ -41,8 +41,6 @@ from app.domain.shifts.tables import WishAnswer
 
 RENEWED_TOKEN_HEADER = "X-Mobile-Card-Session-Token"
 OSLO = ZoneInfo("Europe/Oslo")
-FREE_PLACES_DEFAULT_DAYS = 14
-FREE_PLACES_MAX_DAYS = 62
 MAX_WISHES = 400
 MAX_TEXT = 280
 
@@ -158,6 +156,17 @@ class FreePlaceOut(_Out):
         )
 
 
+class TrainingPartnerOut(_Out):
+    name: str
+    place_kind: PlaceKind
+
+
+class OwnTrainingOut(_Out):
+    # "trainer": the people they train; "trainee": who trains them (may be empty).
+    role: Literal["trainer", "trainee"]
+    people: list[TrainingPartnerOut]
+
+
 class OwnPlacementOut(_Out):
     placement_id: int
     place_kind: PlaceKind
@@ -171,6 +180,8 @@ class OwnPlacementOut(_Out):
     arrives_at: datetime | None
     leaves_at: datetime | None
     absent: bool
+    # Set on a training shift.
+    training: OwnTrainingOut | None = None
 
 
 class PlacementOut(_Out):
@@ -267,14 +278,11 @@ async def list_free_places(
     last: date | None = None,
 ) -> list[FreePlaceOut]:
     """Places nobody holds in published weeks of the volunteer's groups, from ``first`` (default
-    today) to ``last`` (default two weeks on), at most 62 days. One row per shift and place
-    kind, with how many are free and whether the volunteer may take one."""
+    today) to ``last`` (default: no end, since only published weeks have free places). One row
+    per shift and place kind, with how many are free and whether the volunteer may take one."""
     first = first or _today()
-    last = last or first + timedelta(days=FREE_PLACES_DEFAULT_DAYS - 1)
-    if last < first:
+    if last is not None and last < first:
         raise InvalidInputError("last", "must not be before first")
-    if (last - first).days >= FREE_PLACES_MAX_DAYS:
-        raise InvalidInputError("last", f"at most {FREE_PLACES_MAX_DAYS} days")
     places = await service.list_free_places(_vid(actor), first, last, actor)
     return [FreePlaceOut.of(p) for p in places]
 
@@ -318,7 +326,8 @@ async def check_place(actor: Volunteer, service: Service, place_id: int) -> Chec
     responses=_ERRORS,
 )
 async def take_place(actor: Volunteer, service: Service, place_id: int) -> PlacementResultOut:
-    """Take a free place in a published week. The volunteer's answer for the shift becomes want."""
+    """Take a free place in a published week. The volunteer's answer for the shift becomes
+    can, unless it already was want."""
     return placement_result_out(await service.place_volunteer(place_id, _vid(actor), actor))
 
 

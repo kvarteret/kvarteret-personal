@@ -1,16 +1,17 @@
-"""The volunteer's side: own shifts, free places to take or ask for, wishes, absence, the week note
-and the bars a board member works in.
-"""
+"""The volunteer's side: own shifts, free places to take or ask for, wishes, absence and the week
+note."""
 
 from __future__ import annotations
 
 from datetime import date, timedelta
 
-from app.domain.qualifications.tables import PlaceKind
+from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
     InvalidInputError,
     NotFoundError,
     NotPermittedError,
+    OverlappingShiftError,
+    PlaceTakenError,
     ShiftEndedError,
     ShiftStartedError,
     ShiftsError,
@@ -18,14 +19,19 @@ from app.domain.shifts.errors import (
 )
 from app.domain.shifts.facts import (
     Facts,
+    full_name,
     oslo_day,
     semester_of,
+    span_of,
     trial_for,
 )
 from app.domain.shifts.models import (
     Actor,
     FreePlace,
     OwnPlacement,
+    OwnTraining,
+    TrainingPartner,
+    TrainingRole,
     Placement,
     WishItem,
 )
@@ -37,41 +43,62 @@ from app.domain.shifts.rules import (
     week_start,
 )
 from app.domain.shifts.tables import WeekState, WishAnswer
-from app.domain.shifts.service_base import ShiftsServiceBase
+from app.domain.shifts.service_base import ShiftsServiceBase, _week_of
 
 
 class VolunteerMixin(ShiftsServiceBase):
     async def list_free_places(
-        self, volunteer_id: int, first: date, last: date, actor: Actor
+        self, volunteer_id: int, first: date, last: date | None, actor: Actor
     ) -> list[FreePlace]:
-        """Free places in published weeks: in the volunteer's own bars, which they take or ask
-        for, and in other bars of their pool where they have a qualification, which they ask
-        for. Each row says which (``action``)."""
+        """Free places in published weeks from ``first`` to ``last`` (no end when ``None``): in
+        the volunteer's own bars, which they take or ask for, and in other bars of their pool
+        where they have a qualification, which they ask for. Each row says which (``action``)."""
         self._require_self(actor, volunteer_id)
-        today = oslo_day(self._clock())
-        own = await self._own_groups(volunteer_id, today)
-        groups = await self._request_groups(volunteer_id, today)
+        today = self._today()
+        enabled = {row["group_id"] for row in await self.repository.enabled_settings()}
         starts, _ = week_bounds(first)
-        _, ends = week_bounds(last)
+        ends = week_bounds(last)[1] if last is not None else None
         now = self._clock()
         shift_rows = [
             s
-            for s in await self.repository.shifts_between(groups, starts, ends)
-            if not s["cancelled"] and s["starts_at"] > now and first <= oslo_day(s["starts_at"]) <= last
+            for s in await self.repository.shifts_between(enabled, starts, ends)
+            if not s["cancelled"]
+            and s["starts_at"] > now
+            and first <= oslo_day(s["starts_at"])
+            and (last is None or oslo_day(s["starts_at"]) <= last)
         ]
-        facts = await Facts.load(self.repository, shift_rows, {volunteer_id})
+        # Shifts are made for a whole semester, but few weeks are published: leave the drafts out
+        # before loading the facts.
+        weeks = await self.repository.weeks_of({_week_of(s) for s in shift_rows})
+        shift_rows = [
+            s
+            for s in shift_rows
+            if (weeks.get(_week_of(s)) or {}).get("state") == WeekState.PUBLISHED
+        ]
+        # Which bars are theirs depends on the verv that count on the shift's day, not today's.
+        own: dict[int, set[int]] = {}
+        askable: dict[int, set[int]] = {}
+        for s in shift_rows:
+            day = oslo_day(s["starts_at"])
+            if semester_of(day) not in own:
+                own[semester_of(day)] = await self._own_groups(volunteer_id, day)
+                askable[semester_of(day)] = await self._request_groups(volunteer_id, day)
+        shift_rows = [
+            s for s in shift_rows if s["group_id"] in askable[semester_of(oslo_day(s["starts_at"]))]
+        ]
+        facts = await Facts.load(self.repository, shift_rows, {volunteer_id}, today=today)
+        asked = await self._requests(shift_rows, weeks)
+        draft_shifts: dict[int, bool] = {}
         free = []
         for shift in shift_rows:
-            if facts.week_state(shift) is not WeekState.PUBLISHED:
-                continue
-            other_bar = shift["group_id"] not in own
+            other_bar = shift["group_id"] not in own[semester_of(oslo_day(shift["starts_at"]))]
             on_trial = bool(facts.trials.get(volunteer_id))
             may_ask = self._may_ask(facts, volunteer_id, shift) and (
                 not on_trial or facts.trial(volunteer_id, shift) is not None
             )
             if other_bar and not may_ask:
                 continue
-            requested = facts.wishes.get((volunteer_id, shift["id"])) == WishAnswer.WANT.value
+            requested = volunteer_id in asked.get(shift["id"], set())
             # One row per place kind on the shift, with the first free place to take.
             by_kind: dict[PlaceKind, list[int]] = {}
             for place_id, place in facts.places.items():
@@ -86,6 +113,7 @@ class VolunteerMixin(ShiftsServiceBase):
                         place_id=place_ids[0], volunteer_id=volunteer_id, by_leader=False, now=now
                     )
                 )
+                await self._mark_unpublished(check.refusals, draft_shifts)
                 free.append(
                     FreePlace(
                         place_ids[0],
@@ -122,10 +150,14 @@ class VolunteerMixin(ShiftsServiceBase):
         )
         # Only published weeks: a draft is the leaders' plan and may still change, so the
         # volunteer sees a shift once its week is published.
-        def week_of(r: Row) -> tuple[int, date]:
-            return r["group_id"], week_start(oslo_day(r["starts_at"]))
-
-        states = await self.repository.week_states({week_of(r) for r in rows})
+        states = await self.repository.week_states({_week_of(r) for r in rows})
+        visible = [
+            r
+            for r in rows
+            if (r["leaves_at"] or r["ends_at"]) > now
+            and states.get(_week_of(r)) == WeekState.PUBLISHED
+        ]
+        training = await self._own_training(volunteer_id, visible)
         return [
             OwnPlacement(
                 placement_id=r["id"],
@@ -139,11 +171,61 @@ class VolunteerMixin(ShiftsServiceBase):
                 arrives_at=r["arrives_at"],
                 leaves_at=r["leaves_at"],
                 absent=r["absent"],
+                training=training.get(r["id"]),
             )
-            for r in rows
-            if (r["leaves_at"] or r["ends_at"]) > now
-            and states.get(week_of(r)) == WeekState.PUBLISHED
+            for r in visible
         ]
+
+    async def _own_training(self, volunteer_id: int, rows: list[Row]) -> dict[int, OwnTraining]:
+        """Per placement: whom the volunteer trains on the shift, or who trains them, by the rule
+        of the board's warnings (shift_warnings). Absent people neither train nor are trained."""
+        present = [r for r in rows if not r["absent"]]
+        if not present:
+            return {}
+        shift_rows = []
+        for shift_id in sorted({r["shift_id"] for r in present}):
+            shift = await self.repository.shift(shift_id)
+            if shift is not None:
+                shift_rows.append(shift)
+        facts = await Facts.load(self.repository, shift_rows, {volunteer_id}, today=self._today())
+
+        def name(vid: int) -> str:
+            return full_name(facts.volunteers.get(vid, {}))
+
+        result: dict[int, OwnTraining] = {}
+        for own in present:
+            shift = facts.shifts.get(own["shift_id"])
+            if shift is None:
+                continue
+            on_shift = []
+            for p in facts.placements:
+                place = facts.places.get(p["place_id"])
+                if p["absent"] or place is None or place["shift_id"] != shift["id"]:
+                    continue
+                kind = PlaceKind(place["place_kind"])
+                status = facts.qualification(p["volunteer_id"], shift, kind)
+                _, trains = facts.approved_and_trains(p["volunteer_id"], shift)
+                on_shift.append((p["volunteer_id"], kind, status, trains))
+            me = next((x for x in on_shift if x[0] == volunteer_id), None)
+            if me is None:
+                continue
+            others = [x for x in on_shift if x[0] != volunteer_id]
+            if me[2] is QualificationStatus.IN_TRAINING:
+                trainers = tuple(
+                    TrainingPartner(name(vid), kind)
+                    for vid, kind, _, trains in others
+                    if me[1] in trains
+                )
+                result[own["id"]] = OwnTraining(TrainingRole.TRAINEE, trainers)
+                continue
+            trainees = tuple(
+                TrainingPartner(name(vid), kind)
+                for vid, kind, status, _ in others
+                if status is QualificationStatus.IN_TRAINING and kind in me[3]
+            )
+            if trainees:
+                result[own["id"]] = OwnTraining(TrainingRole.TRAINER, trainees)
+        return result
 
     async def list_wishes(self, volunteer_id: int, month: date, actor: Actor) -> list[WishItem]:
         self._require_self(actor, volunteer_id)
@@ -157,7 +239,7 @@ class VolunteerMixin(ShiftsServiceBase):
             for s in await self.repository.shifts_between(groups, starts, ends)
             if not s["cancelled"] and first <= oslo_day(s["starts_at"]) <= last
         ]
-        facts = await Facts.load(self.repository, shift_rows, {volunteer_id})
+        facts = await Facts.load(self.repository, shift_rows, {volunteer_id}, today=self._today())
         now = self._clock()
         return [
             WishItem(
@@ -171,26 +253,87 @@ class VolunteerMixin(ShiftsServiceBase):
         ]
 
     async def report_absence(
-        self, placement_id: int, actor: Actor, message: str | None = None
+        self,
+        placement_id: int,
+        actor: Actor,
+        message: str | None = None,
+        *,
+        expected_version: int | None = None,
     ) -> Placement:
-        return await self._set_absence(placement_id, actor, absent=True, message=message)
+        return await self._set_absence(
+            placement_id, actor, absent=True, message=message, expected_version=expected_version
+        )
 
-    async def withdraw_absence(self, placement_id: int, actor: Actor) -> Placement:
-        return await self._set_absence(placement_id, actor, absent=False, message=None)
+    async def withdraw_absence(
+        self, placement_id: int, actor: Actor, *, expected_version: int | None = None
+    ) -> Placement:
+        return await self._set_absence(
+            placement_id, actor, absent=False, message=None, expected_version=expected_version
+        )
 
     async def _set_absence(
-        self, placement_id: int, actor: Actor, *, absent: bool, message: str | None
+        self,
+        placement_id: int,
+        actor: Actor,
+        *,
+        absent: bool,
+        message: str | None,
+        expected_version: int | None,
     ) -> Placement:
         placement, shift = await self._placement_and_shift(placement_id, lock=True)
         if not await self._leads(actor, shift["group_id"]):
             self._require_self(actor, placement["volunteer_id"])
         if self._clock() >= shift["ends_at"]:
             raise ShiftEndedError()
-        version = await self._touch_week(shift, actor, by_leader=False)
+        if placement["absent"] and not absent:
+            await self._require_still_free(placement, shift, actor)
+        version = await self._touch_week(
+            shift,
+            actor,
+            # Reported by someone else than the volunteer: a leader's change to the week.
+            by_leader=actor.volunteer_id != placement["volunteer_id"],
+            expected_version=expected_version,
+        )
+        if absent:
+            await self._close_request(placement["volunteer_id"], shift)
         await self.repository.update_placement(
             placement_id, absent=absent, absence_message=message.strip() if message else None
         )
         return (await self._result(placement_id, [], version)).placement
+
+    async def _require_still_free(self, placement: Row, shift: Row, actor: Actor) -> None:
+        """Refuses when someone has the place now, or the volunteer is on another shift at the
+        same time. Nothing else is checked: they already had the place."""
+        volunteer_id = placement["volunteer_id"]
+        await self.repository.lock_volunteers({volunteer_id})
+        facts = await self._facts(shift, volunteer_id)
+        check = check_placement(
+            facts.placement_facts(
+                place_id=placement["place_id"],
+                volunteer_id=volunteer_id,
+                # Other shifts they are absent from don't count, as when a leader places them.
+                by_leader=True,
+                now=self._clock(),
+                span=span_of(shift, placement),
+                ignore={placement["id"]},
+            ),
+            override=True,
+        )
+        clashes = [
+            r for r in check.refusals if isinstance(r, PlaceTakenError | OverlappingShiftError)
+        ]
+        if not clashes:
+            return
+        if actor.volunteer_id == volunteer_id:
+            await self._mark_unpublished(clashes)
+        raise clashes[0]
+
+    async def _close_request(self, volunteer_id: int, shift: Row) -> None:
+        """Someone who asked for the shift and then reports absence no longer asks for it."""
+        weeks = await self.repository.weeks_of({_week_of(shift)})
+        asked = await self._requests([shift], weeks)
+        if volunteer_id in asked.get(shift["id"], set()):
+            await self.repository.set_wish(volunteer_id, shift["id"], WishAnswer.CAN.value)
 
     # Wishes and weeks
 
@@ -206,7 +349,8 @@ class VolunteerMixin(ShiftsServiceBase):
         now = self._clock()
         trials = await self.repository.trials({volunteer_id})
         tree = await self._tree() if trials else {}
-        for shift_id, answer in answers:
+        # By id, so two saves at the same moment never wait for each other.
+        for shift_id, answer in sorted(answers, key=lambda pair: pair[0]):
             shift = await self.repository.shift(shift_id)
             if shift is None:
                 raise NotFoundError("Shift", shift_id)
@@ -221,7 +365,7 @@ class VolunteerMixin(ShiftsServiceBase):
                 # Only asking (want) or taking it back (cannot); "can" is for draft weeks.
                 if not in_trial and WishAnswer(answer) is WishAnswer.CAN:
                     raise WeekPublishedError()
-                facts = await Facts.load(self.repository, [shift], {volunteer_id})
+                facts = await Facts.load(self.repository, [shift], {volunteer_id}, today=self._today())
                 if not self._may_ask(facts, volunteer_id, shift):
                     raise NotPermittedError("No qualification for any place on the shift.")
             elif shift["group_id"] not in await self._own_groups(volunteer_id, day):
@@ -236,7 +380,7 @@ class VolunteerMixin(ShiftsServiceBase):
         self._require_self(actor, volunteer_id)
         if not 0 <= weekday <= 6:
             raise InvalidInputError("weekday", "must be 0 (Monday) to 6 (Sunday)")
-        semester = semester_of(oslo_day(self._clock()))
+        semester = semester_of(self._today())
         await self.repository.set_weekday_wish(
             volunteer_id, semester, weekday, WishAnswer(answer).value
         )

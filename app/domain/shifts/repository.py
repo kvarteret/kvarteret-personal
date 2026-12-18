@@ -160,15 +160,16 @@ class ShiftsRepository(SqlAlchemyRepository):
         )
         return await self.fetch_scalar(stmt)
 
-    async def member_group_ids(self, volunteer_id: int, semester: int) -> set[int]:
+    async def member_group_ids(self, volunteer_id: int, semesters: set[int]) -> set[int]:
         stmt = select(role_assignments.c.group_id).where(
             role_assignments.c.volunteer_id == volunteer_id,
-            role_assignments.c.semester == semester,
+            role_assignments.c.semester.in_(semesters),
         )
         return set(await self.fetch_scalars_all(stmt))
 
-    async def members(self, group_ids: set[int], semester: int) -> list[Row]:
-        """Volunteers with a verv this semester in one of ``group_ids``, one row per group."""
+    async def members(self, group_ids: set[int], semesters: set[int]) -> list[Row]:
+        """Volunteers with a verv in one of ``semesters`` in one of ``group_ids``, one row per
+        group."""
         if not group_ids:
             return []
         stmt = (
@@ -181,7 +182,7 @@ class ShiftsRepository(SqlAlchemyRepository):
             .join(role_assignments, role_assignments.c.volunteer_id == volunteer_records.c.id)
             .where(
                 role_assignments.c.group_id.in_(group_ids),
-                role_assignments.c.semester == semester,
+                role_assignments.c.semester.in_(semesters),
             )
             .distinct()
         )
@@ -247,17 +248,32 @@ class ShiftsRepository(SqlAlchemyRepository):
             )
         )
 
+    async def lock_volunteers(self, volunteer_ids: set[int]) -> None:
+        """One change at a time to where these people are placed, until the transaction ends. The
+        overlap rule looks at every shift they have, and locking one shift doesn't cover that."""
+        for volunteer_id in sorted(volunteer_ids):
+            await self.execute(
+                select(
+                    func.pg_advisory_xact_lock(
+                        func.hashtextextended(f"shift-volunteer:{volunteer_id}", 0)
+                    )
+                )
+            )
+
     # Shifts, places and placements
 
     async def shift(self, shift_id: int, *, lock: bool = False) -> Row | None:
         stmt = select(*_SHIFT_COLUMNS).select_from(_SHIFT_FROM).where(shifts.c.id == shift_id)
         if lock:
-            stmt = stmt.with_for_update(of=shifts)
+            # FOR NO KEY UPDATE: changes to the shift wait for each other, but saving a wish for it
+            # doesn't, since a wish only needs the shift to exist.
+            stmt = stmt.with_for_update(of=shifts, key_share=True)
         return await self.fetch_first_mapping(stmt)
 
     async def shifts_between(
-        self, group_ids: set[int], starts: datetime, ends: datetime
+        self, group_ids: set[int], starts: datetime, ends: datetime | None
     ) -> list[Row]:
+        """Shifts starting from ``starts`` and before ``ends`` (no end when ``None``)."""
         if not group_ids:
             return []
         stmt = (
@@ -266,7 +282,7 @@ class ShiftsRepository(SqlAlchemyRepository):
             .where(
                 shifts.c.group_id.in_(group_ids),
                 shifts.c.starts_at >= starts,
-                shifts.c.starts_at < ends,
+                *([shifts.c.starts_at < ends] if ends is not None else []),
             )
             .order_by(shifts.c.starts_at, shifts.c.id)
         )
@@ -343,11 +359,23 @@ class ShiftsRepository(SqlAlchemyRepository):
         return await self.fetch_all_mappings(stmt)
 
     async def insert_placement(
-        self, place_id: int, volunteer_id: int, placed_by: UUID | None
+        self,
+        place_id: int,
+        volunteer_id: int,
+        placed_by: UUID | None,
+        *,
+        arrives_at: datetime | None = None,
+        leaves_at: datetime | None = None,
     ) -> int:
         return await self.fetch_scalar(
             insert(shift_placements)
-            .values(place_id=place_id, volunteer_id=volunteer_id, placed_by=placed_by)
+            .values(
+                place_id=place_id,
+                volunteer_id=volunteer_id,
+                placed_by=placed_by,
+                arrives_at=arrives_at,
+                leaves_at=leaves_at,
+            )
             .returning(shift_placements.c.id)
         )
 
@@ -424,7 +452,10 @@ class ShiftsRepository(SqlAlchemyRepository):
             )
         )
 
-    async def week_states(self, group_week_pairs: set[tuple[int, date]]) -> dict[tuple[int, date], str]:
+    async def weeks_of(
+        self, group_week_pairs: set[tuple[int, date]]
+    ) -> dict[tuple[int, date], Row]:
+        """The rows of these (group, week) pairs. A week without a row is a draft."""
         if not group_week_pairs:
             return {}
         conditions = [
@@ -432,7 +463,12 @@ class ShiftsRepository(SqlAlchemyRepository):
             for group_id, week in group_week_pairs
         ]
         rows = await self.fetch_all_mappings(select(shift_weeks).where(or_(*conditions)))
-        return {(row["group_id"], row["week_start"]): row["state"] for row in rows}
+        return {(row["group_id"], row["week_start"]): row for row in rows}
+
+    async def week_states(
+        self, group_week_pairs: set[tuple[int, date]]
+    ) -> dict[tuple[int, date], str]:
+        return {pair: row["state"] for pair, row in (await self.weeks_of(group_week_pairs)).items()}
 
     async def week_row(self, group_id: int, week_start: date) -> Row | None:
         return await self.fetch_first_mapping(
@@ -510,16 +546,18 @@ class ShiftsRepository(SqlAlchemyRepository):
             )
         )
 
-    async def requests(self, shift_ids: list[int], since: datetime) -> list[Row]:
-        """Who answered "want" for these shifts after ``since``: asking for the shift once the
-        week is published."""
-        if not shift_ids:
+    async def requests(self, shifts_since: list[tuple[list[int], datetime]]) -> list[Row]:
+        """Who answered "want" for the shifts of each pair after its time: asking for the shift
+        once the week is published."""
+        if not shifts_since:
             return []
         w = shift_wishes
+        conditions = [
+            and_(w.c.shift_id.in_(shift_ids), w.c.updated_at >= since)
+            for shift_ids, since in shifts_since
+        ]
         return await self.fetch_all_mappings(
-            select(w.c.shift_id, w.c.volunteer_id).where(
-                w.c.shift_id.in_(shift_ids), w.c.answer == "want", w.c.updated_at >= since
-            )
+            select(w.c.shift_id, w.c.volunteer_id).where(w.c.answer == "want", or_(*conditions))
         )
 
     async def weekday_wishes(self, volunteer_ids: set[int], semesters: set[int]) -> list[Row]:

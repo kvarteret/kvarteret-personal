@@ -55,11 +55,15 @@ class AlreadyOnShiftError(ShiftsError):
 
 
 class OverlappingShiftError(ShiftsError):
-    """The volunteer holds a place on another shift at the same time, in any group."""
+    """The volunteer holds a place on another shift at the same time, in any group.
 
-    def __init__(self, shift_id: int) -> None:
+    ``unpublished`` is set for the volunteer when that shift's week is still a draft: they do not
+    see the shift in their own list, so the app says why they are blocked."""
+
+    def __init__(self, shift_id: int, *, unpublished: bool = False) -> None:
         super().__init__(f"The volunteer is already on shift {shift_id} at that time.")
         self.shift_id = shift_id
+        self.unpublished = unpublished
 
 
 class NotInPoolError(ShiftsError):
@@ -126,10 +130,11 @@ class PlaceKindNotAllowedError(ShiftsError):
 
 
 class InvalidInputError(ShiftsError):
+    """``reason`` is English text for the log, so it is only in the message, not in the data."""
+
     def __init__(self, field: str, reason: str) -> None:
         super().__init__(f"Invalid {field}: {reason}")
         self.field = field
-        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)

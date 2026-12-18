@@ -136,6 +136,8 @@ class PoolMember:
     volunteer_id: int
     name: str
     member_of: int
+    # The name of that group, for people from other bars.
+    member_of_name: str
     qualifications: dict[PlaceKind, QualificationStatus]
     shifts_this_week: int
     shifts_this_month: int
@@ -156,6 +158,9 @@ class PoolMember:
     missing_courses: list[MissingCourse] = field(default_factory=list)
     # The place kinds they are approved for and take training shifts for.
     trains: list[PlaceKind] = field(default_factory=list)
+    # The place kinds they are approved for in a group above this one. Training or approving
+    # them here changes nothing.
+    approved_above: list[PlaceKind] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +233,27 @@ class FreePlace:
     requested: bool = False
 
 
+class TrainingRole(StrEnum):
+    TRAINER = "trainer"
+    TRAINEE = "trainee"
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingPartner:
+    name: str
+    place_kind: PlaceKind
+
+
+@dataclass(frozen=True, slots=True)
+class OwnTraining:
+    """A training shift as one volunteer sees it: whom they train, or who trains them. A trainee's
+    list is empty when nobody on the shift takes their kind of trainee; the leader sees a
+    warning about that."""
+
+    role: TrainingRole
+    people: tuple[TrainingPartner, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class OwnPlacement:
     placement_id: int
@@ -241,6 +267,7 @@ class OwnPlacement:
     arrives_at: datetime | None
     leaves_at: datetime | None
     absent: bool
+    training: OwnTraining | None = None
 
 
 @dataclass(frozen=True, slots=True)

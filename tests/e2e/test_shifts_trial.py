@@ -17,10 +17,11 @@ from app.domain.shifts.errors import (
     NotPermittedError,
     NotQualifiedError,
     NoTrainerOnShiftWarning,
+    OverlappingShiftError,
     PrerequisiteOverriddenWarning,
     WeekPublishedError,
 )
-from app.domain.shifts.models import Actor
+from app.domain.shifts.models import Actor, OwnTraining, TrainingPartner, TrainingRole
 from app.domain.shifts.tables import WishAnswer
 from tests.e2e.conftest import requires_e2e_database
 from tests.e2e.test_shifts_service import (
@@ -77,6 +78,9 @@ async def test_someone_on_trial_answers_and_a_leader_gives_them_a_trial_shift() 
     assert pool[0].volunteer_id == NORA
     assert pool[0].trial is not None and pool[0].trial.has_trial_shift is False
     assert pool[0].trial.ends_on == date(2027, 1, 25)
+    # Also in a week without shifts.
+    later = await service.get_pool(STJERNESALEN, date(2027, 2, 1), ADMIN)
+    assert (later[0].volunteer_id, later[0].trial) == (NORA, pool[0].trial)
 
     # She answers for the published week; a volunteer who is not on trial cannot.
     await service.set_wishes(NORA, [(places["shift"], WishAnswer.WANT)], _volunteer(NORA))
@@ -100,6 +104,23 @@ async def test_someone_on_trial_answers_and_a_leader_gives_them_a_trial_shift() 
     pool = await service.get_pool(STJERNESALEN, WEEK, ADMIN)
     nora = next(m for m in pool if m.volunteer_id == NORA)
     assert nora.trial is not None and nora.trial.has_trial_shift is True
+
+
+async def test_someone_who_reported_absence_is_not_suggested_for_their_own_place() -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    shift = places["shift"]
+    await service.set_wishes(KARI, [(shift, WishAnswer.WANT)], _volunteer(KARI))
+    await service.set_wishes(EVEN, [(shift, WishAnswer.CAN)], _volunteer(EVEN))
+    placed = await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+    await service.report_absence(placed.placement.placement_id, ADMIN, "syk")
+
+    suggestions = await service.suggest_placements(STJERNESALEN, WEEK, ADMIN)
+
+    # Her place is free again, and she wanted the shift, but she said she cannot come.
+    assert KARI not in {s.volunteer_id for s in suggestions}
+    assert EVEN in {s.volunteer_id for s in suggestions}
 
 
 async def test_suggestions_fill_free_places_from_answers_and_leave_trial_people_out() -> None:
@@ -246,6 +267,58 @@ async def test_only_an_approved_skiftleder_trains_new_skjenkere() -> None:
     pool = {m.volunteer_id: m for m in await service.get_pool(STJERNESALEN, WEEK, ADMIN)}
     assert PlaceKind.SKJENKER not in pool[KARI].trains
     assert PlaceKind.SKJENKER in pool[EVEN].trains
+
+
+async def test_own_shifts_say_who_trains_whom() -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    # Even is an approved skiftleder and skjenker; Sara is a new skjenker; Kari an approved one.
+    await _qualify(
+        "INSERT INTO public.volunteer_qualifications (volunteer_id, group_id, place_kind, status)"
+        " VALUES (12, 1, 'skjenker', 'approved')"
+    )
+    await service.place_volunteer(places["skiftleder"], EVEN, ADMIN)
+    await service.place_volunteer(places["skjenker1"], SARA, ADMIN, override=True)
+    await service.place_volunteer(places["skjenker2"], KARI, ADMIN)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+
+    async def training(volunteer: int) -> OwnTraining | None:
+        return (await service.list_placements(volunteer, _volunteer(volunteer)))[0].training
+
+    assert await training(EVEN) == OwnTraining(
+        TrainingRole.TRAINER, (TrainingPartner("Sara H", PlaceKind.SKJENKER),)
+    )
+    assert await training(SARA) == OwnTraining(
+        TrainingRole.TRAINEE, (TrainingPartner("Even M", PlaceKind.SKIFTLEDER),)
+    )
+    assert await training(KARI) is None
+
+    # Even stops taking new skjenkere: Sara is still on a training shift, with nobody named.
+    await _qualify(
+        "UPDATE public.volunteer_qualifications SET takes_trainees = false"
+        " WHERE volunteer_id = 12 AND place_kind = 'skjenker'"
+    )
+    assert await training(EVEN) is None
+    assert await training(SARA) == OwnTraining(TrainingRole.TRAINEE, ())
+
+
+async def test_an_overlap_with_a_shift_in_a_draft_week_says_so() -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    # Kari's shift is in a draft week: she does not see it in her own list, so a refusal for
+    # overlapping it says the week is unpublished.
+    await service.place_volunteer(places["skjenker1"], KARI, ADMIN)
+    assert await service.list_placements(KARI, _volunteer(KARI)) == []
+    draft = OverlappingShiftError(places["shift"])
+    await service._mark_unpublished([draft])
+    assert draft.unpublished is True
+
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    published = OverlappingShiftError(places["shift"])
+    await service._mark_unpublished([published])
+    assert published.unpublished is False
 
 
 async def test_suggestions_never_come_from_other_bars() -> None:

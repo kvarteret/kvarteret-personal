@@ -1,11 +1,16 @@
 """One-off copy of verv into qualifications, so Skiftlista starts with the people a group has.
 
-It reads the verv held in a group and the groups below it (Skjenkegruppen and its bars), in every
-semester, and gives each person the qualifications their verv imply, on that group, so they count
-in every bar below it. Qualifications are written through ``QualificationsService``.
+It reads the verv held in a group and the groups below it (Skjenkegruppen and its bars), this
+semester and the one before, and gives each person the qualifications their verv imply, on that
+group, so they count in every bar below it. Run in January 2027, it counts spring 2027 and autumn
+2026. Qualifications are written through ``QualificationsService``.
 
-- Dry run by default: nothing is written; it prints counts per verv and the verv it does not
-  recognise. No names are printed.
+- People with only older verv get nothing. The report says how many they are, since some may need
+  a qualification by hand.
+- Pensjonist and Hjelpsom in a group that has both bar and kitchen verv give nothing either: the
+  verv doesn't say which they did. They are counted, for a person to decide.
+- Dry run by default: nothing is written; it prints the semesters, counts per verv and the
+  verv it does not recognise. No names are printed.
 - ``--apply`` writes, and only when ``COPY_CONFIRM`` equals the whole target, written
   ``user@host:port/database`` (no password), which the dry run prints.
 - Nothing that exists is changed: someone already qualified for a place kind is left as they are,
@@ -23,8 +28,9 @@ import asyncio
 import os
 import sys
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -40,6 +46,9 @@ from app.domain.qualifications.repository import QualificationsRepository
 from app.domain.qualifications.service import QualificationsService
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus, volunteer_qualifications
 from app.domain.role_assignments.tables import assignment_roles, role_assignments
+from app.domain.shifts.facts import semester_of
+from app.domain.shifts.rules import OSLO
+from app.shared.semester import format_semester_code
 
 CONFIRM_ENV = "COPY_CONFIRM"
 SK, SL, KOKK = PlaceKind.SKJENKER, PlaceKind.SKIFTLEDER, PlaceKind.KOKK
@@ -60,9 +69,11 @@ VERV_PLACE_KINDS: dict[str, frozenset[PlaceKind]] = {
 }
 
 # Verv every subgroup has, which give what that subgroup does: kokk in the kitchen, skjenker in a
-# bar. A group is a kitchen when it has a kitchen verv, so no group name is written here.
+# bar. A group is a kitchen when it has a kitchen verv, so no group name is written here. A group
+# with both kinds, as Skjenkegruppen itself has, doesn't say which, so a person decides.
 SUBGROUP_VERV = frozenset({"pensjonist", "hjelpsom"})
 KITCHEN_VERV = frozenset({"kokk", "kokkeleder"})
+BAR_VERV = frozenset(VERV_PLACE_KINDS) - KITCHEN_VERV
 
 
 class CopyRefused(Exception):
@@ -73,6 +84,7 @@ class CopyRefused(Exception):
 class Verv:
     volunteer_id: int
     name: str | None
+    semester: int
     group_id: int | None = None
 
 
@@ -84,28 +96,53 @@ class Plan:
     # Verv name -> people holding it, for the report.
     by_verv: Counter[str] = field(default_factory=Counter)
     unrecognised: Counter[str] = field(default_factory=Counter)
+    # Pensjonist and Hjelpsom in a group with both bar and kitchen verv.
+    undecided: Counter[str] = field(default_factory=Counter)
+    # People whose verv are all from before the counted semesters.
+    only_older: int = 0
 
 
 def verv_key(name: str | None) -> str:
     return (name or "").strip().casefold()
 
 
+def counted_semesters(today: date) -> tuple[int, int]:
+    """This semester and the one before it."""
+    current = semester_of(today)
+    starts = date(current // 10, 1 if current % 10 == 1 else 7, 1)
+    return current, semester_of(starts - timedelta(days=1))
+
+
 def plan_copy(
     verv: Iterable[Verv],
     existing: set[tuple[int, PlaceKind]],
     *,
+    semesters: Collection[int],
     kitchen_groups: frozenset[int] = frozenset(),
+    mixed_groups: frozenset[int] = frozenset(),
     mapping: Mapping[str, frozenset[PlaceKind]] = VERV_PLACE_KINDS,
 ) -> Plan:
-    """What to add: one qualification per person and place kind their verv give, except those
-    they already have. Pensjonist and Hjelpsom give kokk in a kitchen group and skjenker
-    elsewhere. Pure: no database."""
+    """What to add: one qualification per person and place kind their verv in ``semesters`` give,
+    except those they already have. Pensjonist and Hjelpsom give kokk in a kitchen group, nothing
+    in a mixed group (a person decides) and skjenker elsewhere. Pure: no database."""
+    verv = list(verv)
     plan = Plan()
+    older = {row.volunteer_id for row in verv if row.semester < min(semesters)}
+    plan.only_older = len(
+        older - {row.volunteer_id for row in verv if row.semester >= min(semesters)}
+    )
     wanted: set[tuple[int, PlaceKind]] = set()
     seen: set[tuple[int, str]] = set()
     for row in verv:
+        if row.semester not in semesters:
+            continue
         key = verv_key(row.name)
         label = row.name.strip() if row.name and row.name.strip() else "(no verv)"
+        if key in SUBGROUP_VERV and row.group_id in mixed_groups:
+            if (row.volunteer_id, f"{key} (undecided)") not in seen:
+                seen.add((row.volunteer_id, f"{key} (undecided)"))
+                plan.undecided[label] += 1
+            continue
         if key in SUBGROUP_VERV:
             in_kitchen = row.group_id in kitchen_groups
             kinds = frozenset({KOKK if in_kitchen else SK})
@@ -139,12 +176,24 @@ def check_apply(database_url: str, confirm: str | None) -> None:
         raise CopyRefused(f"To write, set {CONFIRM_ENV}={expected}.")
 
 
-def format_report(plan: Plan, group_name: str, target: str, applied: bool) -> str:
-    lines = [f"Copy of verv to qualifications in {group_name} ({target})", ""]
+def format_report(
+    plan: Plan, group_name: str, target: str, applied: bool, semesters: Sequence[int]
+) -> str:
+    lines = [f"Copy of verv to qualifications in {group_name} ({target})"]
+    lines.append("Semesters counted: " + ", ".join(format_semester_code(s) or "" for s in semesters))
+    lines.append("")
     lines.append("People per verv that gives qualifications:")
     lines += [f"  {name}: {count}" for name, count in sorted(plan.by_verv.items())] or ["  none"]
     lines.append("Verv that give nothing (check that none is missing from the mapping):")
     lines += [f"  {name}: {count}" for name, count in sorted(plan.unrecognised.items())] or ["  none"]
+    lines.append(
+        "Decide by hand, and give these people skjenker or kokk (their group has both bar and "
+        "kitchen verv):"
+    )
+    lines += [f"  {name}: {count}" for name, count in sorted(plan.undecided.items())] or ["  none"]
+    lines.append(
+        f"People with only older verv, who get nothing (some may need it by hand): {plan.only_older}"
+    )
     per_kind = Counter(kind.value for _, kind in plan.to_add)
     lines.append(f"Already qualified, left as they are: {plan.already}")
     lines.append(
@@ -175,32 +224,37 @@ async def _group(session, name: str) -> tuple[int, set[int]]:
 
 
 async def copy_verv(
-    database_url: str, group_name: str, *, apply: bool, confirm: str | None
+    database_url: str,
+    group_name: str,
+    *,
+    apply: bool,
+    confirm: str | None,
+    today: date | None = None,
 ) -> str:
+    semesters = counted_semesters(today or datetime.now(OSLO).date())
     if apply:
         check_apply(database_url, confirm)
     runtime = build_database_runtime(Settings(database_url=database_url))
     try:
         async with session_scope(runtime) as session:
             group_id, below = await _group(session, group_name)
-            kitchen_groups = frozenset(
-                row.group_id
-                for row in (
-                    await session.execute(
-                        select(assignment_roles.c.group_id, assignment_roles.c.name).where(
-                            assignment_roles.c.group_id.in_(below)
-                        )
+            roles = (
+                await session.execute(
+                    select(assignment_roles.c.group_id, assignment_roles.c.name).where(
+                        assignment_roles.c.group_id.in_(below)
                     )
-                ).all()
-                if verv_key(row.name) in KITCHEN_VERV
-            )
+                )
+            ).all()
+            with_kitchen = {row.group_id for row in roles if verv_key(row.name) in KITCHEN_VERV}
+            with_bar = {row.group_id for row in roles if verv_key(row.name) in BAR_VERV}
             verv = [
-                Verv(row.volunteer_id, row.name, row.group_id)
+                Verv(row.volunteer_id, row.name, row.semester, row.group_id)
                 for row in (
                     await session.execute(
                         select(
                             role_assignments.c.volunteer_id,
                             assignment_roles.c.name,
+                            role_assignments.c.semester,
                             role_assignments.c.group_id,
                         )
                         .select_from(
@@ -221,7 +275,13 @@ async def copy_verv(
                     )
                 ).all()
             }
-            plan = plan_copy(verv, existing, kitchen_groups=kitchen_groups)
+            plan = plan_copy(
+                verv,
+                existing,
+                semesters=semesters,
+                kitchen_groups=frozenset(with_kitchen - with_bar),
+                mixed_groups=frozenset(with_kitchen & with_bar),
+            )
             if apply:
                 service = QualificationsService(QualificationsRepository())
                 actor = Actor(auth_user_id=None, is_admin=True)
@@ -233,7 +293,9 @@ async def copy_verv(
                         status=QualificationStatus.APPROVED,
                         actor=actor,
                     )
-        return format_report(plan, group_name, target_fingerprint(database_url), apply)
+        return format_report(
+            plan, group_name, target_fingerprint(database_url), apply, semesters
+        )
     finally:
         await runtime.aclose()
 
