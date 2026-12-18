@@ -308,3 +308,11 @@ class GenerateResult:
     created: list[tuple[int, date]]
     skipped: list[tuple[int, date]]
     blocked: list[tuple[int, date]]
+
+
+@dataclass(frozen=True, slots=True)
+class DeletedMessages:
+    """How many texts the daily job cleared."""
+
+    absence_messages: int
+    week_notes: int

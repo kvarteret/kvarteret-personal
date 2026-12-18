@@ -127,6 +127,7 @@ _EVENT_FIELDS: dict[str, frozenset[str]] = {
         }
     ),
     "mobile_card.session.invalid": frozenset({"reason"}),
+    "shifts.old_messages.deleted": frozenset({"absences_cleared", "notes_cleared"}),
     "mobile_card.client_session_logout": frozenset(
         {
             "event_name",
