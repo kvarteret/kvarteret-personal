@@ -27,6 +27,7 @@ from app.domain.shifts.models import (
     Placement,
     WishItem,
 )
+from app.domain.shifts.repository import Row
 from app.domain.shifts.rules import (
     week_bounds,
     week_start,
@@ -79,6 +80,12 @@ class VolunteerMixin(ShiftsServiceBase):
         rows = await self.repository.volunteer_placements(
             {volunteer_id}, now - timedelta(days=1), now + timedelta(days=366)
         )
+        # Only published weeks: a draft is the leaders' plan and may still change, so the
+        # volunteer sees a shift once its week is published.
+        def week_of(r: Row) -> tuple[int, date]:
+            return r["group_id"], week_start(oslo_day(r["starts_at"]))
+
+        states = await self.repository.week_states({week_of(r) for r in rows})
         return [
             OwnPlacement(
                 placement_id=r["id"],
@@ -95,6 +102,7 @@ class VolunteerMixin(ShiftsServiceBase):
             )
             for r in rows
             if (r["leaves_at"] or r["ends_at"]) > now
+            and states.get(week_of(r)) == WeekState.PUBLISHED
         ]
 
     async def list_wishes(self, volunteer_id: int, month: date, actor: Actor) -> list[WishItem]:
