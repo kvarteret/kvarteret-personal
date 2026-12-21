@@ -33,9 +33,10 @@ from app.domain.volunteer_applications.state_machine import (
     ApplicationState,
     DomainEventRecord,
 )
-from app.domain.volunteer_applications.tables import domain_events
+from app.domain.audit.tables import domain_events
 from app.domain.volunteer_applications.models import (
     PublicProspectGroup,
+    UnavailableApplicationRoleError,
     PublicProspectRequestClaim,
     PublicProspectRegistrationResult,
     TrialApplicantCardSnapshot,
@@ -305,6 +306,11 @@ class VolunteerApplicationsRepository(SqlAlchemyRepository):
         initial_group_id: int | None = None,
         initial_role_id: int | None = None,
     ) -> VolunteerApplicationInvite:
+        if initial_role_id is not None and (
+            initial_group_id is None
+            or not await self.role_matches_group(group_id=initial_group_id, role_id=initial_role_id)
+        ):
+            raise UnavailableApplicationRoleError(initial_group_id, initial_role_id)
         session = self.session
         row = (
             (
@@ -413,8 +419,10 @@ class VolunteerApplicationsRepository(SqlAlchemyRepository):
             .where(
                 assignment_roles.c.group_id == group_id,
                 assignment_roles.c.name == role_name,
+                assignment_roles.c.archived.is_(False),
             )
             .limit(1)
+            .with_for_update(read=True)
         )
 
     async def save_submission(
@@ -824,12 +832,13 @@ class VolunteerApplicationsRepository(SqlAlchemyRepository):
     async def role_matches_group(self, *, role_id: int, group_id: int) -> bool:
         return bool(
             await self.fetch_scalar(
-                select(
-                    exists().where(
-                        assignment_roles.c.id == role_id,
-                        assignment_roles.c.group_id == group_id,
-                    )
+                select(assignment_roles.c.id)
+                .where(
+                    assignment_roles.c.id == role_id,
+                    assignment_roles.c.group_id == group_id,
+                    assignment_roles.c.archived.is_(False),
                 )
+                .with_for_update(read=True)
             )
         )
 

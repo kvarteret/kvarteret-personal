@@ -14,7 +14,10 @@ from app.dependencies import (
 from app.errors import NotConfiguredError
 from app.observability import log_admin_activity
 from app.infrastructure.media.photo_processing import InvalidPhotoError, PhotoUploadTooLargeError
-from app.domain.volunteer_applications.models import ActiveVolunteerRegistrationExistsError
+from app.domain.volunteer_applications.models import (
+    ActiveVolunteerRegistrationExistsError,
+    UnavailableApplicationRoleError,
+)
 from app.domain.volunteer_applications.service import (
     VolunteerApplicationConflictError,
     VolunteerAlreadyExistsError,
@@ -31,6 +34,7 @@ from app.web.routes.volunteer_applications.pages import (
 )
 from app.web.upload_helpers import read_upload_file_limited
 
+_UNAVAILABLE_ROLE = "Velg et aktivt verv i den valgte gruppen."
 _VOLUNTEER_APPS_PATH = "/volunteer-applications"
 
 router = APIRouter()
@@ -58,7 +62,7 @@ async def volunteer_applications_create_invite(
         if not any(role.role_id == parsed_role_id for role in available_roles):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Selected verv does not belong to the chosen group.",
+                detail=_UNAVAILABLE_ROLE,
             )
     try:
         invite = await volunteer_applications_service.create_volunteer_application_invitation(
@@ -68,6 +72,8 @@ async def volunteer_applications_create_invite(
             initial_role_id=parsed_role_id,
             actor_user_account_id=current_user.user_account_id,
         )
+    except UnavailableApplicationRoleError as exc:
+        raise HTTPException(status_code=400, detail=_UNAVAILABLE_ROLE) from exc
     except VolunteerAlreadyExistsError as exc:
         return RedirectResponse(url=f"/volunteers/{exc.volunteer_id}", status_code=status.HTTP_303_SEE_OTHER)
     except ActiveVolunteerRegistrationExistsError as exc:
@@ -109,6 +115,8 @@ async def volunteer_application_approve(
             base_url=str(request.base_url).rstrip("/"),
             actor_user_account_id=current_user.user_account_id,
         )
+    except UnavailableApplicationRoleError as exc:
+        raise HTTPException(status_code=400, detail=_UNAVAILABLE_ROLE) from exc
     except VolunteerAlreadyExistsError as exc:
         return RedirectResponse(
             url=f"/volunteers/{exc.volunteer_id}?duplicate_application_id={application_id}",
@@ -178,6 +186,8 @@ async def volunteer_application_start_trial(
         )
     except VolunteerApplicationNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except UnavailableApplicationRoleError as exc:
+        raise HTTPException(status_code=400, detail="Velg et aktivt verv før prøvetiden starter.") from exc
     except VolunteerApplicationConflictError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     log_admin_activity(

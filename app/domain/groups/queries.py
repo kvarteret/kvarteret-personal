@@ -36,6 +36,7 @@ from app.domain.groups.models import (
 )
 from app.domain.groups.tables import groups
 from app.domain.role_assignments.tables import assignment_roles, role_assignments
+from app.domain.volunteer_applications.tables import volunteer_application_invites
 from app.domain.volunteers.tables import volunteer_photos, volunteer_records
 from app.shared.semester import (
     format_semester_code,
@@ -46,6 +47,15 @@ from app.shared.coercion import coerce_datetime
 from app.shared.text import build_full_name
 
 logger = logging.getLogger("app.performance")
+
+
+INVITATION_BLOCKER = "role_referenced_by_invitation"
+
+
+def role_has_invitation():
+    return select(volunteer_application_invites.c.id).where(
+        volunteer_application_invites.c.initial_role_id == assignment_roles.c.id
+    ).exists()
 
 
 class GroupsQueries(SubgroupQueries):
@@ -109,6 +119,8 @@ class GroupsQueries(SubgroupQueries):
             literal(None, type_=BigInteger()).label("position_id"),
             literal(None, type_=Text()).label("position_name"),
             literal(None, type_=Integer()).label("position_points"),
+            literal(False).label("archived"),
+            literal(False).label("has_invitation"),
             literal(None, type_=Integer()).label("position_assignment_count"),
             literal(None, type_=BigInteger()).label("history_id"),
             literal(None, type_=BigInteger()).label("volunteer_id"),
@@ -134,6 +146,8 @@ class GroupsQueries(SubgroupQueries):
                 assignment_roles.c.id.label("position_id"),
                 assignment_roles.c.name.label("position_name"),
                 assignment_roles.c.penguin_points.label("position_points"),
+                assignment_roles.c.archived,
+                role_has_invitation().label("has_invitation"),
                 func.coalesce(role_assignment_counts.c.assignment_count, 0).label(
                     "position_assignment_count"
                 ),
@@ -199,6 +213,8 @@ class GroupsQueries(SubgroupQueries):
             recent_members.c.member_role_id.label("position_id"),
             literal(None, type_=Text()).label("position_name"),
             literal(None, type_=Integer()).label("position_points"),
+            literal(False).label("archived"),
+            literal(False).label("has_invitation"),
             literal(None, type_=Integer()).label("position_assignment_count"),
             recent_members.c.id.label("history_id"),
             recent_members.c.volunteer_id.label("volunteer_id"),
@@ -242,6 +258,8 @@ class GroupsQueries(SubgroupQueries):
         contact_name = " ".join(
             filter(None, [contact.get("first_name"), contact.get("last_name")])
         ).strip()
+        archived_ids = {row["position_id"] for row in rows if row.get("archived")}
+        positions.sort(key=lambda item: ((item.role_name or "").lower(), item.role_id))
         return GroupDetail(
             group_id=group_row["group_id"],
             name=group_row["group_name"],
@@ -255,10 +273,8 @@ class GroupsQueries(SubgroupQueries):
             recruitment_contact_email=contact.get("recruitment_contact_email"),
             recruitment_contact_volunteer_id=contact.get("recruitment_contact_volunteer_id"),
             recruitment_contact_volunteer_name=contact_name or None,
-            positions=sorted(
-                positions,
-                key=lambda item: ((item.role_name or "").lower(), item.role_id),
-            ),
+            positions=[item for item in positions if item.role_id not in archived_ids],
+            archived_positions=[item for item in positions if item.role_id in archived_ids],
             recent_members=sorted(
                 members,
                 key=lambda item: (
@@ -633,6 +649,12 @@ class GroupsQueries(SubgroupQueries):
             .where(role_assignments.c.group_id == group_id)
         )
         blockers: list[str] = []
+        if await self.fetch_scalar(
+            select(assignment_roles.c.id)
+            .where(assignment_roles.c.group_id == group_id, role_has_invitation())
+            .limit(1)
+        ):
+            blockers.append(INVITATION_BLOCKER)
         if child_group_count:
             blockers.append("Gruppen har undergrupper.")
         if history_count:
@@ -681,6 +703,8 @@ def _build_group_detail_lists(
                 if assignment_count
                 else []
             )
+            if row.get("has_invitation"):
+                blockers.append(INVITATION_BLOCKER)
             positions.append(
                 GroupPositionItem(
                     role_id=row["position_id"],

@@ -3,6 +3,7 @@ from __future__ import annotations
 from app.dependencies import get_settings
 from app.domain.groups.directory import member_directory
 
+from typing import Literal
 from urllib.parse import parse_qs, quote, urlsplit
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Path, Request, status
@@ -24,17 +25,19 @@ from app.domain.groups.service import (
     GroupsService,
 )
 from app.domain.role_assignments.semester_transfer import (
+    InvalidTransferRoleError,
     SemesterTransferEntry,
     SemesterTransferService,
 )
 from app.domain.role_assignments.models import (
     DuplicateRoleAssignmentError,
     InvalidRoleAssignmentError,
+    UnavailableAssignmentRoleError,
     VolunteerNotFoundError,
 )
 from app.domain.role_assignments.service import RoleAssignmentsService
 from app.web.route_helpers import blocked_http_exception, log_and_redirect
-from app.web.routes.groups.pages import GROUP_HISTORY_EXPANDED_SEMESTERS, assignment_form_context
+from app.web.routes.groups.pages import GROUP_HISTORY_EXPANDED_SEMESTERS, assignment_form_context, group_blocker_messages
 from app.web.templates import templates
 
 _GROUP_NOT_FOUND = "Group not found."
@@ -157,7 +160,7 @@ async def groups_delete(
     try:
         deleted = await groups_service.delete_group(group_id)
     except GroupDeleteBlockedError as exc:
-        raise blocked_http_exception(exc.blockers) from exc
+        raise blocked_http_exception(group_blocker_messages(exc.blockers)) from exc
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=_GROUP_NOT_FOUND
@@ -262,6 +265,8 @@ async def group_role_assignments_create(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
         ) from exc
+    except UnavailableAssignmentRoleError:
+        return _redirect_group_assignment_error(group_id, "Velg et aktivt verv i den valgte gruppen.")
     except (DuplicateRoleAssignmentError, InvalidRoleAssignmentError) as exc:
         return _redirect_group_assignment_error(group_id, str(exc))
     return log_and_redirect(
@@ -327,6 +332,31 @@ async def group_roles_update(
     )
 
 
+@router.post("/groups/{group_id}/roles/{role_id}/availability", include_in_schema=False)
+async def group_role_availability(
+    request: Request,
+    group_id: int = Path(..., ge=1, le=POSTGRES_INT_MAX),
+    role_id: int = Path(..., ge=1, le=POSTGRES_INT_MAX),
+    action: Literal["archive", "restore"] = Form(...),
+    current_user=Depends(require_management_user),
+    groups_service: GroupsService = Depends(get_groups_service),
+):
+    changed = await groups_service.set_role_archived(
+        group_id, role_id, archived=action == "archive", actor_id=current_user.user_account_id
+    )
+    if not changed:
+        raise HTTPException(status_code=409, detail="Vervet er endret eller finnes ikke i gruppen.")
+    return log_and_redirect(
+        request=request,
+        user=current_user,
+        action=f"group_role.{action}",
+        subject_type="group_role",
+        subject_id=role_id,
+        details={"group_id": group_id},
+        redirect_path=f"/groups/{group_id}",
+    )
+
+
 @router.delete("/groups/{group_id}/roles/{role_id}")
 async def group_roles_delete(
     request: Request,
@@ -338,7 +368,7 @@ async def group_roles_delete(
     try:
         deleted = await groups_service.delete_group_role(group_id, role_id)
     except GroupRoleDeleteBlockedError as exc:
-        raise blocked_http_exception(exc.blockers) from exc
+        raise blocked_http_exception(group_blocker_messages(exc.blockers)) from exc
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Group role not found."
@@ -446,22 +476,22 @@ async def groups_apply_semester_transfer(
     current_user=Depends(require_management_user),
     transfer_service: SemesterTransferService = Depends(get_semester_transfer_service),
 ):
-    entries = [
-        SemesterTransferEntry(
-            volunteer_id=volunteer_id,
-            role_id=(
-                int(role_ids[index])
-                if index < len(role_ids) and role_ids[index].strip()
-                else None
-            ),
+    if len(role_ids) != len(volunteer_ids):
+        raise HTTPException(status_code=422, detail="Velg et verv for hver frivillig.")
+    entries = []
+    for volunteer_id, raw_role_id in zip(volunteer_ids, role_ids, strict=True):
+        role_id = _parse_required_int(raw_role_id)
+        if role_id is None or not 1 <= role_id <= POSTGRES_INT_MAX:
+            raise HTTPException(status_code=422, detail="Velg et aktivt verv for hver frivillig.")
+        entries.append(SemesterTransferEntry(volunteer_id=volunteer_id, role_id=role_id))
+    try:
+        await transfer_service.apply_transfer(
+            group_id=group_id,
+            target_semester=target_semester,
+            entries=entries,
         )
-        for index, volunteer_id in enumerate(volunteer_ids)
-    ]
-    await transfer_service.apply_transfer(
-        group_id=group_id,
-        target_semester=target_semester,
-        entries=entries,
-    )
+    except InvalidTransferRoleError as exc:
+        raise HTTPException(status_code=409, detail="Velg et aktivt verv i gruppen for hver frivillig.") from exc
     return log_and_redirect(
         request=request,
         user=current_user,

@@ -15,8 +15,11 @@ from sqlalchemy import (
 from app.domain.admin_accounts.tables import group_admin_memberships
 from app.domain.courses.tables import group_course_requirements
 from app.domain.groups.tables import groups
+from app.domain.audit.tables import domain_events
 from app.domain.role_assignments.tables import assignment_roles, role_assignments
 from app.domain.groups.queries import (
+    INVITATION_BLOCKER,
+    role_has_invitation,
     GroupBreakdownItem,
     GroupDetail,
     GroupListItem,
@@ -120,6 +123,9 @@ class GroupsServiceProtocol(Protocol):
     async def delete_group(self, group_id: int) -> bool: ...
     async def create_group_role(self, group_id: int, *, role_name: str, pingvin_points: int) -> int | None: ...
     async def update_group_role(self, group_id: int, role_id: int, *, role_name: str, pingvin_points: int) -> bool: ...
+    async def set_role_archived(
+        self, group_id: int, role_id: int, *, archived: bool, actor_id: int | None
+    ) -> bool: ...
     async def delete_group_role(self, group_id: int, role_id: int) -> bool: ...
     async def delete_group_history_entry(self, group_id: int, history_id: int) -> None: ...
 
@@ -229,6 +235,13 @@ class GroupsService(GroupsQueries):
         return archived_group_id == group_id
 
     async def delete_group(self, group_id: int) -> bool:
+        # Serialize with invitations before taking a fresh snapshot of blockers.
+        await self.execute(
+            select(assignment_roles.c.id)
+            .where(assignment_roles.c.group_id == group_id)
+            .order_by(assignment_roles.c.id)
+            .with_for_update()
+        )
         blockers = await self._get_group_delete_blockers(group_id)
         if blockers:
             raise GroupDeleteBlockedError(blockers)
@@ -274,6 +287,7 @@ class GroupsService(GroupsQueries):
                 .where(
                     assignment_roles.c.id == role_id,
                     assignment_roles.c.group_id == group_id,
+                    assignment_roles.c.archived.is_(False),
                 )
                 .values(
                     name=normalized_role_name,
@@ -286,6 +300,33 @@ class GroupsService(GroupsQueries):
 
         updated_role_id = await callback(self.session)
         return updated_role_id == role_id
+
+    async def set_role_archived(
+        self, group_id: int, role_id: int, *, archived: bool, actor_id: int | None
+    ) -> bool:
+        changed = await self.session.scalar(
+            update(assignment_roles)
+            .where(
+                assignment_roles.c.id == role_id,
+                assignment_roles.c.group_id == group_id,
+                assignment_roles.c.archived.is_(not archived),
+            )
+            .values(archived=archived)
+            .returning(assignment_roles.c.id)
+        )
+        if changed is None:
+            return False
+        await self.execute(
+            insert(domain_events).values(
+                event_type="group_role_archived" if archived else "group_role_restored",
+                actor_user_account_id=actor_id,
+                subject_type="group_role",
+                subject_id=role_id,
+                payload={"group_id": group_id, "previous_state": "active" if archived else "archived"},
+                occurred_at=datetime.now(UTC),
+            )
+        )
+        return True
 
     async def delete_group_role(self, group_id: int, role_id: int) -> bool:
         blockers = await self._get_group_role_delete_blockers(group_id, role_id)
@@ -317,12 +358,9 @@ class GroupsService(GroupsQueries):
 
     async def _get_group_role_delete_blockers(self, group_id: int, role_id: int) -> list[str]:
         role_exists = await self.fetch_scalar(
-            select(func.count())
-            .select_from(assignment_roles)
-            .where(
-                assignment_roles.c.id == role_id,
-                assignment_roles.c.group_id == group_id,
-            )
+            select(assignment_roles.c.id)
+            .where(assignment_roles.c.id == role_id, assignment_roles.c.group_id == group_id)
+            .with_for_update()
         )
         if not role_exists:
             return []
@@ -335,6 +373,10 @@ class GroupsService(GroupsQueries):
             )
         )
         blockers: list[str] = []
+        if await self.fetch_scalar(
+            select(assignment_roles.c.id).where(assignment_roles.c.id == role_id, role_has_invitation())
+        ):
+            blockers.append(INVITATION_BLOCKER)
         if history_count:
             blockers.append("Vervet har medlemmer og kan ikke slettes.")
         return blockers

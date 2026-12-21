@@ -32,6 +32,7 @@ from app.domain.volunteer_applications.models import (
     PublicProspectRegistrationResult,
     VolunteerAlreadyExistsError as VolunteerAlreadyExistsError,
     VolunteerApplicationConflictError,
+    UnavailableApplicationRoleError,
     VolunteerApplicationDetail,
     VolunteerApplicationFieldConflictError,
     VolunteerApplicationFieldValidationError,
@@ -669,6 +670,14 @@ class VolunteerApplicationsService(VolunteerApplicationsQueries):
         owns_profile = detail.owns_volunteer_profile
         if start_trial and trial_assignment_id is None:
             resolved_group_id = detail.initial_group_id or detail.first_choice_group_id
+            if (
+                resolved_group_id is not None
+                and detail.initial_role_id is not None
+                and not await repository.role_matches_group(
+                    role_id=detail.initial_role_id, group_id=resolved_group_id
+                )
+            ):
+                raise UnavailableApplicationRoleError(resolved_group_id, detail.initial_role_id)
             trial_volunteer_id = (
                 trial_volunteer_id
                 or await repository.find_volunteer_id_by_email(detail.email)
@@ -813,9 +822,7 @@ class VolunteerApplicationsService(VolunteerApplicationsQueries):
                 role_id=resolved_role_id, group_id=resolved_group_id
             )
         ):
-            raise VolunteerApplicationConflictError(
-                "The selected initial assignment_roles is no longer valid for the chosen group."
-            )
+            raise UnavailableApplicationRoleError(resolved_group_id, resolved_role_id)
         if assignment_year is not None and not 1900 <= assignment_year <= 3000:
             raise VolunteerApplicationConflictError(
                 "Year must be between 1900 and 3000."
