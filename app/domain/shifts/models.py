@@ -9,6 +9,7 @@ from uuid import UUID
 
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import ShiftsError, ShiftWarning
+from app.domain.shifts.rules import MissingCourse
 from app.domain.shifts.tables import WeekState, WishAnswer
 
 
@@ -105,6 +106,8 @@ class WeekStatus:
     week_start: date
     state: WeekState
     changed_after_publish: bool
+    # Set after publishing or unpublishing: the week's new version.
+    version: int | None = None
 
 
 class AnswerStatus(StrEnum):
@@ -133,6 +136,8 @@ class PoolMember:
     volunteer_id: int
     name: str
     member_of: int
+    # The name of that group, for people from other bars.
+    member_of_name: str
     qualifications: dict[PlaceKind, QualificationStatus]
     shifts_this_week: int
     shifts_this_month: int
@@ -146,6 +151,37 @@ class PoolMember:
     wishes: dict[int, WishAnswer]
     week_off: bool
     week_note: str | None
+    # Set while their application is on trial: a leader must give them a trial shift.
+    trial: TrialInfo | None = None
+    # Required courses for the group they have no valid completion of this week. A leader may
+    # place them anyway only where the course allows it.
+    missing_courses: list[MissingCourse] = field(default_factory=list)
+    # The place kinds they are approved for and take training shifts for.
+    trains: list[PlaceKind] = field(default_factory=list)
+    # The place kinds they are approved for in a group above this one. Training or approving
+    # them here changes nothing.
+    approved_above: list[PlaceKind] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class TrialInfo:
+    ends_on: date
+    # Whether they hold a place, not reported absent, on a shift since the trial started.
+    has_trial_shift: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Suggestion:
+    """One place the engine suggests for one volunteer. The reason is data: their answer and
+    how many shifts they have had this semester. Nothing is placed."""
+
+    place_id: int
+    shift_id: int
+    volunteer_id: int
+    answer: WishAnswer
+    shifts_so_far: int
+    # "trainee" or "trainer" on a training shift, otherwise None.
+    role: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +193,8 @@ class Placement:
     arrives_at: datetime | None
     leaves_at: datetime | None
     absent: bool
+    # The week's version after the change, for the leader's next change.
+    week_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +211,9 @@ class CheckResult:
 
 @dataclass(frozen=True, slots=True)
 class FreePlace:
+    """The free places of one kind on one shift, as one row. ``place_id`` is the first free one,
+    the one to take; the rules are the same for all of them, so they are checked once."""
+
     place_id: int
     place_kind: PlaceKind
     shift_id: int
@@ -181,6 +222,36 @@ class FreePlace:
     venue: str
     starts_at: datetime
     ends_at: datetime
+    free: int = 1
+    # Why the volunteer may not take one now. Empty: they may.
+    refusals: list[ShiftsError] = field(default_factory=list)
+    # "take": they may take it. "request": they may ask for the shift (a "want" a leader sees),
+    # because they lack a qualification or course, are on trial, or it is another bar. None:
+    # neither, for example too young or already busy then.
+    action: str | None = None
+    # Whether they have asked for the shift already.
+    requested: bool = False
+
+
+class TrainingRole(StrEnum):
+    TRAINER = "trainer"
+    TRAINEE = "trainee"
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingPartner:
+    name: str
+    place_kind: PlaceKind
+
+
+@dataclass(frozen=True, slots=True)
+class OwnTraining:
+    """A training shift as one volunteer sees it: whom they train, or who trains them. A trainee's
+    list is empty when nobody on the shift takes their kind of trainee; the leader sees a
+    warning about that."""
+
+    role: TrainingRole
+    people: tuple[TrainingPartner, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +267,7 @@ class OwnPlacement:
     arrives_at: datetime | None
     leaves_at: datetime | None
     absent: bool
+    training: OwnTraining | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,3 +308,11 @@ class GenerateResult:
     created: list[tuple[int, date]]
     skipped: list[tuple[int, date]]
     blocked: list[tuple[int, date]]
+
+
+@dataclass(frozen=True, slots=True)
+class DeletedMessages:
+    """How many texts the daily job cleared."""
+
+    absence_messages: int
+    week_notes: int

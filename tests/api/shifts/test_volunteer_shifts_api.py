@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from app.dependencies import get_shifts_service
+from app.dependencies import get_qualifications_service, get_shifts_service
 from app.domain.qualifications.tables import PlaceKind
 from app.domain.shifts.errors import (
     MultipleShiftsInWeekWarning,
@@ -27,8 +27,11 @@ from app.domain.shifts.models import (
     FreePlace,
     GroupRef,
     OwnPlacement,
+    OwnTraining,
     Placement,
     PlacementResult,
+    TrainingPartner,
+    TrainingRole,
     WishItem,
 )
 from app.domain.shifts.tables import WishAnswer
@@ -63,6 +66,10 @@ def api():
         }
     )
     app.dependency_overrides[get_shifts_service] = lambda: service
+    qualifications = SimpleNamespace(
+        list_own_qualifications=AsyncMock(), set_takes_trainees=AsyncMock()
+    )
+    app.dependency_overrides[get_qualifications_service] = lambda: qualifications
     sessions = app.state.container.mobile_card_service.sessions
     client = TestClient(app)
     client.headers["Authorization"] = f"Bearer {sessions.build_token({'person_id': VOLUNTEER})}"
@@ -71,6 +78,7 @@ def api():
         service=service,
         sessions=sessions,
         mobile_card=app.state.container.mobile_card_service,
+        qualifications=qualifications,
     )
 
 
@@ -135,21 +143,38 @@ def test_groups_are_the_volunteers_own(api):
     api.service.get_volunteer_access.assert_awaited_once_with(VOLUNTEER, ME)
 
 
-def test_free_places_default_to_two_weeks_and_refuse_long_ranges(api):
+def test_free_places_have_no_end_unless_asked_and_refuse_a_backwards_range(api):
     api.service.list_free_places.return_value = [
-        FreePlace(31, PlaceKind.SKJENKER, 21, 2, "Kveldsskift", "Stjernesalen", STARTS, ENDS)
+        FreePlace(31, PlaceKind.SKJENKER, 21, 2, "Kveldsskift", "Stjernesalen", STARTS, ENDS,
+                  free=3, action="take"),
+        FreePlace(30, PlaceKind.SKIFTLEDER, 21, 2, "Kveldsskift", "Stjernesalen", STARTS, ENDS,
+                  refusals=[NotQualifiedError("skiftleder")], action="request", requested=True),
     ]
     response = api.client.get(f"{BASE}/free-places", params={"first": "2027-01-11"})
-    assert response.json()[0]["place_kind"] == "skjenker"
+    skjenker, skiftleder = response.json()
+    assert (skjenker["place_kind"], skjenker["free"], skjenker["allowed"]) == ("skjenker", 3, True)
+    assert skiftleder["allowed"] is False
+    assert skiftleder["refusals"][0]["code"] == "not_qualified"
+    assert (skjenker["action"], skjenker["requested"]) == ("take", False)
+    assert (skiftleder["action"], skiftleder["requested"]) == ("request", True)
     api.service.list_free_places.assert_awaited_once_with(
-        VOLUNTEER, date(2027, 1, 11), date(2027, 1, 24), ME
+        VOLUNTEER, date(2027, 1, 11), None, ME
     )
-    too_long = api.client.get(
-        f"{BASE}/free-places", params={"first": "2027-01-01", "last": "2027-03-31"}
+    # A long range is fine: only published weeks have free places.
+    api.service.list_free_places.reset_mock()
+    long = api.client.get(
+        f"{BASE}/free-places", params={"first": "2027-01-01", "last": "2027-06-30"}
     )
-    assert too_long.status_code == 422
-    assert too_long.json()["code"] == "invalid_input"
-    assert too_long.json()["data"]["field"] == "last"
+    assert long.status_code == 200
+    api.service.list_free_places.assert_awaited_once_with(
+        VOLUNTEER, date(2027, 1, 1), date(2027, 6, 30), ME
+    )
+    backwards = api.client.get(
+        f"{BASE}/free-places", params={"first": "2027-01-11", "last": "2027-01-10"}
+    )
+    assert backwards.status_code == 422
+    assert backwards.json()["code"] == "invalid_input"
+    assert backwards.json()["data"]["field"] == "last"
 
 
 def test_own_placements_show_partial_times_and_absence(api):
@@ -160,6 +185,21 @@ def test_own_placements_show_partial_times_and_absence(api):
     body = api.client.get(f"{BASE}/placements").json()[0]
     assert body["leaves_at"].startswith("2027-01-15T20:00")
     assert body["absent"] is True
+    assert body["training"] is None
+
+
+def test_own_placements_say_whom_one_trains(api):
+    api.service.list_placements.return_value = [
+        OwnPlacement(41, PlaceKind.SKIFTLEDER, 21, 2, "Kveldsskift", "Stjernesalen",
+                     STARTS, ENDS, None, None, False,
+                     OwnTraining(TrainingRole.TRAINER,
+                                 (TrainingPartner("Sara H", PlaceKind.SKJENKER),)))
+    ]
+    body = api.client.get(f"{BASE}/placements").json()[0]
+    assert body["training"] == {
+        "role": "trainer",
+        "people": [{"name": "Sara H", "place_kind": "skjenker"}],
+    }
 
 
 def test_check_returns_refusals_and_warnings_as_codes(api):
@@ -259,3 +299,20 @@ def test_a_renewed_session_comes_back_in_a_header(api, monkeypatch):
     api.service.get_volunteer_access.return_value = []
     response = api.client.get(f"{BASE}/groups")
     assert response.headers["X-Mobile-Card-Session-Token"] == "fresh-token"
+
+
+def test_a_volunteer_turns_training_shifts_off_for_themselves(api):
+    row = SimpleNamespace(
+        group_id=1, place_kind=PlaceKind.SKIFTLEDER, status="approved", takes_trainees=True
+    )
+    api.qualifications.list_own_qualifications.return_value = [row]
+    assert api.client.get(f"{BASE}/qualifications").json()[0]["takes_trainees"] is True
+    api.qualifications.set_takes_trainees.return_value = SimpleNamespace(
+        group_id=1, place_kind=PlaceKind.SKIFTLEDER, status="approved", takes_trainees=False
+    )
+    response = api.client.put(
+        f"{BASE}/qualifications/1/skiftleder/takes-trainees", json={"takes_trainees": False}
+    )
+    assert response.json()["takes_trainees"] is False
+    call = api.qualifications.set_takes_trainees.await_args.kwargs
+    assert call["volunteer_id"] == VOLUNTEER and call["own_volunteer_id"] == VOLUNTEER
