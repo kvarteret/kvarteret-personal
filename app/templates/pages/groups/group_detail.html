@@ -3,15 +3,52 @@
 
 {% block page_content %}
   <section class="grid gap-7">
+    {% set view = request.query_params.get('view', 'members') if directory else 'legacy' %}
+    {% if directory %}
+      {% if view not in ['members','roles','stats','history','settings'] %}{% set view = 'members' %}{% endif %}
+      {% if assignment_error %}{% set view = 'members' %}{% endif %}
+      <header class="grid min-w-0 gap-4">
+        <nav aria-label="Gruppesti" class="flex flex-wrap items-center gap-2 text-sm font-medium text-stone-700">
+          <a class="hover:underline underline-offset-4" href="/groups">Grupper</a>
+          {% if group.parent_group_id %}
+            {% set parent = group_options|selectattr('group_id','equalto',group.parent_group_id)|first %}
+            <span aria-hidden="true">›</span>
+            <a class="hover:underline underline-offset-4" href="/groups/{{ group.parent_group_id }}">{{ parent.name if parent else 'Hovedgruppe' }}</a>
+          {% endif %}
+          <span aria-hidden="true">›</span><span aria-current="page">{{ group.name }}</span>
+        </nav>
+        <h1 class="text-4xl font-light tracking-tight">{{ group.name }}</h1>
+        {% if group.description %}
+          <p class="max-w-prose text-stone-700">{{ group.description|truncate(180) }}</p>
+          {% if group.description|length > 180 %}
+            <details><summary>Vis hele historien</summary><p>{{ group.description }}</p></details>
+          {% endif %}
+        {% endif %}
+        {% if group.subgroups %}
+          <div class="flex flex-wrap gap-2">
+            {% for child in group.subgroups %}<a class="bg-kvarteret-surface px-3 py-2 text-sm font-medium hover:underline" href="/groups/{{ child.group_id }}">{{ child.name }} →</a>{% endfor %}
+          </div>
+        {% endif %}
+        <nav aria-label="Gruppesider" class="flex justify-between overflow-x-auto border-b border-stone-300 sm:justify-start sm:gap-1">
+          {% for key, label in [('members','Medlemmer'),('roles','Verv'),('stats','Statistikk'),('history','Historikk'),('settings','Innstillinger')] %}
+            <a href="/groups/{{ group.group_id }}?view={{ key }}" class="inline-flex min-h-11 items-center border-b-[3px] px-0 text-xs font-semibold sm:px-5 sm:text-base {% if view == key %}border-kvarteret-red bg-kvarteret-surface{% else %}border-transparent hover:bg-white/60{% endif %}" {% if view == key %}aria-current="page"{% endif %}>{{ label }}</a>
+          {% endfor %}
+        </nav>
+      </header>
+      {% if view == 'members' %}{% include "components/groups/board.html" %}{% endif %}
+    {% else %}
     {% call page_header("Gruppeinformasjon", group.name, group.description or "Ingen beskrivelse") %}
       {% if can_manage_group %}
         <a class="app-button" href="/groups/{{ group.group_id }}/semester-transfer">Flytt til nytt semester</a>
       {% endif %}
       {{ history_back_button('/groups', 'Tilbake til grupper') }}
     {% endcall %}
+    {% endif %}
 
-    <div class="grid gap-6 xl:grid-cols-2">
+    {% if view in ['legacy','roles','settings'] %}
+    <div class="grid gap-6 {% if view != 'roles' %}xl:grid-cols-2{% endif %}">
       <section class="app-panel">
+        {% if view != "roles" %}
         <h2 class="text-2xl font-medium tracking-tight text-stone-900">Om gruppen</h2>
         {% if can_manage_group %}
           <form action="/groups/{{ group.group_id }}?_method=PATCH" class="mt-5 grid gap-4" method="post">
@@ -93,6 +130,8 @@
           </dl>
         {% endif %}
 
+        {% endif %}
+        {% if view != "settings" %}
         <h2 class="mt-8 text-2xl font-medium tracking-tight text-stone-900">Verv</h2>
         <div class="mt-5 grid gap-3">
           {% for position in group.positions %}
@@ -136,12 +175,17 @@
             </div>
           </form>
         {% endif %}
+        {% endif %}
       </section>
-
-      {% include "components/groups/group_recent_history_panel.html" %}
+      {% if view != "roles" %}{% include "components/groups/group_recent_history_panel.html" %}{% endif %}
     </div>
 
+    {% endif %}
+    {% if view in ['legacy','stats'] %}
     {{ lazy_panel('/groups/' ~ group.group_id ~ '/stats', 'Laster gruppestatistikk...', trigger='load', panel_id='group-stats-panel') }}
+    {% endif %}
+    {% if view in ['legacy','history'] %}
     {{ lazy_panel('/groups/' ~ group.group_id ~ '/history', 'Laster full historikk...', trigger='load', panel_id='group-history-panel') }}
+    {% endif %}
   </section>
 {% endblock %}
