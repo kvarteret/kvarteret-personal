@@ -26,9 +26,10 @@ class RoleAssignmentsRepository(SqlAlchemyRepository):
         )
 
     async def course_exists(self, course_id: int) -> bool:
-        return bool(
-            await self.fetch_scalar(select(exists().where(courses.c.id == course_id)))
-        )
+        return bool(await self.fetch_scalar(
+            select(courses.c.id).where(courses.c.id == course_id, courses.c.is_active)
+            .with_for_update(read=True)
+        ))
 
     async def course_completion_exists(
         self,

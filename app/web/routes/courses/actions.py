@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 
-from app.dependencies import get_courses_service, require_management_user
+from app.auth.permissions import Permission, has_permission, require_permission
+from app.dependencies import (
+    get_courses_service,
+    require_admin_user,
+    require_authenticated_user,
+    require_management_user,
+)
 from app.domain.courses.service import (
     CourseCompletionNotFoundError,
     CourseDeleteBlockedError,
@@ -18,7 +25,10 @@ from app.web.route_helpers import blocked_http_exception, log_and_redirect
 router = APIRouter()
 
 
-@router.post("/courses")
+@router.post(
+    "/courses",
+    dependencies=[Depends(require_permission(Permission.COURSE_EDIT_RECORDS))],
+)
 async def courses_create(
     request: Request,
     name: str = Form(...),
@@ -37,7 +47,10 @@ async def courses_create(
     )
 
 
-@router.patch("/courses/{course_id}")
+@router.patch(
+    "/courses/{course_id}",
+    dependencies=[Depends(require_permission(Permission.COURSE_EDIT_RECORDS))],
+)
 async def courses_update(
     request: Request,
     course_id: int,
@@ -63,11 +76,14 @@ async def courses_update(
     )
 
 
-@router.delete("/courses/{course_id}")
+@router.delete(
+    "/courses/{course_id}",
+    dependencies=[Depends(require_permission(Permission.COURSE_DELETE))],
+)
 async def courses_delete(
     request: Request,
     course_id: int,
-    current_user=Depends(require_management_user),
+    current_user=Depends(require_admin_user),
     courses_service: CoursesService = Depends(get_courses_service),
 ):
     try:
@@ -88,7 +104,10 @@ async def courses_delete(
     )
 
 
-@router.post("/courses/{course_id}/completions")
+@router.post(
+    "/courses/{course_id}/completions",
+    dependencies=[Depends(require_permission(Permission.COURSE_EDIT_RECORDS))],
+)
 async def courses_add_completion(
     request: Request,
     course_id: int,
@@ -128,7 +147,10 @@ async def courses_add_completion(
     )
 
 
-@router.delete("/courses/{course_id}/completions/{completion_id}")
+@router.delete(
+    "/courses/{course_id}/completions/{completion_id}",
+    dependencies=[Depends(require_permission(Permission.COURSE_EDIT_RECORDS))],
+)
 async def courses_delete_completion(
     request: Request,
     course_id: int,
@@ -152,4 +174,92 @@ async def courses_delete_completion(
         subject_id=completion_id,
         details={"course_id": course_id},
         redirect_path=f"/courses/{course_id}",
+    )
+
+
+def _saved(request, user, course_id, found, action, details, anchor):
+    if not found:
+        raise HTTPException(status_code=404, detail="Course or group not found.")
+    return log_and_redirect(
+        request=request,
+        user=user,
+        action=f"course.{action}",
+        subject_type="course",
+        subject_id=course_id,
+        details=details,
+        redirect_path=f"/courses/{course_id}#{anchor}",
+    )
+
+
+@router.post(
+    "/courses/{course_id}/status",
+    dependencies=[Depends(require_permission(Permission.COURSE_WRITE))],
+)
+async def course_status(
+    request: Request,
+    course_id: int,
+    active: bool = Form(...),
+    user=Depends(require_authenticated_user),
+    service: CoursesService = Depends(get_courses_service),
+):
+    found = await service.set_active(course_id, active)
+    return _saved(
+        request, user, course_id, found, "status", {"active": active}, "status"
+    )
+
+
+@router.post(
+    "/courses/{course_id}/equivalents",
+    dependencies=[Depends(require_permission(Permission.COURSE_WRITE))],
+)
+async def course_equivalent(
+    request: Request,
+    course_id: int,
+    other: int = Form(...),
+    enabled: bool = Form(...),
+    user=Depends(require_authenticated_user),
+    service: CoursesService = Depends(get_courses_service),
+):
+    found = await service.set_equivalence(course_id, other, enabled)
+    return _saved(
+        request,
+        user,
+        course_id,
+        found,
+        "equivalence",
+        {"other": other, "enabled": enabled},
+        "equivalents",
+    )
+
+
+@router.post(
+    "/courses/{course_id}/requirements",
+    dependencies=[Depends(require_permission(Permission.COURSE_GROUP_REQUIREMENTS))],
+)
+async def course_requirement(
+    request: Request,
+    course_id: int,
+    group: int = Form(...),
+    mode: Literal["on", "off", "inherit"] = Form(...),
+    user=Depends(require_authenticated_user),
+    service: CoursesService = Depends(get_courses_service),
+):
+    try:
+        found = await service.set_requirement(
+            course_id,
+            group,
+            mode,
+            manager=user.auth_user_id,
+            admin=has_permission(user, Permission.COURSE_WRITE),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Group access required.") from exc
+    return _saved(
+        request,
+        user,
+        course_id,
+        found,
+        "requirement",
+        {"group": group, "mode": mode},
+        "requirements",
     )

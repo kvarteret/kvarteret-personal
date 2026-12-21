@@ -1114,6 +1114,307 @@ async def test_the_pool_says_what_is_approved_in_a_group_above(session) -> None:
     assert above[OLA] == above[SARA] == []
 
 
+async def test_kurs32_pause_preserves_history_and_stops_registration_and_block(session):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService, InvalidCourseCompletionError
+
+    kurs = CoursesService(CoursesRepository())
+    service = _service()
+    await _setup_stjernesalen(service)
+    await kurs.set_active(BRANNKURS, False)
+    assert len((await kurs.get_course_detail(BRANNKURS)).recent_completions) == 3
+    with pytest.raises(InvalidCourseCompletionError):
+        await kurs.create_course_completions(
+            course_id=1, volunteer_ids=[SARA], year=2027, term=1
+        )
+    assert not await kurs.list_courses()
+    await service.place_volunteer((await _places(service))["skjenker1"], SARA, ADMIN)
+    await kurs.set_active(BRANNKURS, True)
+    assert len(await kurs.list_courses()) == 1
+
+
+async def test_kurs32_inherited_requirement_can_be_waived_only_in_scope(session):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    kurs = CoursesService(CoursesRepository())
+    leader = uuid4()
+    await session.execute(
+        text(
+            "INSERT INTO public.group_admin_memberships (auth_user_id,group_id,created_at) VALUES (:id,2,now())"
+        ),
+        {"id": leader},
+    )
+    for target in (SKJENKE, GRONDAHLS):
+        with pytest.raises(PermissionError):
+            await kurs.set_requirement(1, target, "off", manager=leader)
+    service = _service()
+    await _setup_stjernesalen(service)
+    await kurs.set_requirement(1, STJERNESALEN, "off", manager=leader)
+    place = (await _places(service))["skjenker1"]
+    pool = {
+        v.volunteer_id: v for v in await service.get_pool(STJERNESALEN, WEEK, ADMIN)
+    }
+    assert not pool[SARA].missing_courses
+    await kurs.set_requirement(1, STJERNESALEN, "inherit", manager=leader)
+    with pytest.raises(ConfirmationRequiredError):
+        await service.place_volunteer(place, SARA, ADMIN)
+
+
+async def test_kurs32_equivalent_courses_satisfy_both_requirements_without_copying(
+    session,
+):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    kurs = CoursesService(CoursesRepository())
+    await session.execute(
+        text("INSERT INTO public.courses (id,name) VALUES (2,'Digital'),(3,'Other')")
+    )
+    await kurs.set_requirement(2, 1, "on", admin=True, manager=None)
+    await kurs.create_course_completion(
+        course_id=2, volunteer_id=SARA, year=2026, term=2
+    )
+    service = _service()
+    await _setup_stjernesalen(service)
+    await kurs.set_equivalence(2, 1, True)
+    await kurs.set_equivalence(2, 3, True)
+    pool = {
+        v.volunteer_id: v for v in await service.get_pool(STJERNESALEN, WEEK, ADMIN)
+    }
+    assert not pool[KARI].missing_courses and not pool[SARA].missing_courses
+    assert len((await kurs.get_course_detail(1)).recent_completions) == 3
+    await kurs.set_requirement(3, 1, "on", admin=True, manager=None)
+    pool = {
+        v.volunteer_id: v for v in await service.get_pool(STJERNESALEN, WEEK, ADMIN)
+    }
+    assert [v.course_id for v in pool[KARI].missing_courses] == [3]
+    await kurs.set_equivalence(1, 2, False)
+    with pytest.raises(ConfirmationRequiredError):
+        await service.place_volunteer(
+            (await _places(service))["skjenker1"], SARA, ADMIN
+        )
+
+
+async def test_kurs32_overview_counts_people_once_across_subgroups_and_semesters(
+    session,
+):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    kurs = CoursesService(CoursesRepository())
+    await session.execute(
+        text(
+            "INSERT INTO public.role_assignments (volunteer_id,group_id,role_id,semester,contract_signed) VALUES (10,3,2,20271,true)"
+        )
+    )
+    await kurs.create_course_completion(
+        course_id=1, volunteer_id=KARI, year=2027, term=1
+    )
+    overview = await kurs.overview(group_id=SKJENKE, semester=20271)
+    assert overview.members == 4
+    (course,) = overview.courses
+    assert course.people == 3
+    assert course.groups == ["Grøndahls", "Skjenkegruppen", "Stjernesalen"]
+    await kurs.set_requirement(1, 2, "off", manager=None, admin=True)
+    detail = await kurs.get_course_detail(1, admin=True)
+    assert [g.group_name for g in detail.required_groups] == [
+        "Grøndahls",
+        "Skjenkegruppen",
+    ]
+    assert detail.exceptions[0].group_name == "Stjernesalen"
+
+
+async def test_kurs32_inactive_history_is_searchable_but_volunteer_registration_is_closed(
+    session,
+):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService, CourseDeleteBlockedError
+    from app.domain.role_assignments.repository import RoleAssignmentsRepository
+    from app.domain.role_assignments.service import (
+        RoleAssignmentsService,
+        InvalidCourseCompletionError,
+    )
+
+    kurs = CoursesService(CoursesRepository())
+    await kurs.set_active(1, False)
+    assert [c.course_id for c in await kurs.list_courses(include_inactive=True)] == [1]
+    with pytest.raises(CourseDeleteBlockedError):
+        await kurs.delete_course(1)
+    roles = RoleAssignmentsService(RoleAssignmentsRepository(), lambda _: None)
+    with pytest.raises(InvalidCourseCompletionError):
+        await roles.add_course_completion(
+            volunteer_id=SARA, course_id=1, year=2027, term=1
+        )
+
+
+async def test_kurs32_skonk_reads_effective_requirements_and_status(session):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    kurs = CoursesService(CoursesRepository())
+
+    async def required():
+        return set(
+            await session.scalars(
+                text(
+                    "SELECT group_id FROM agent.group_course_requirements WHERE course_id=1"
+                )
+            )
+        )
+
+    assert await required() == {SKJENKE, STJERNESALEN, GRONDAHLS}
+    await kurs.set_requirement(1, STJERNESALEN, "off", manager=None, admin=True)
+    assert await required() == {SKJENKE, GRONDAHLS}
+    await kurs.set_active(1, False)
+    assert not await required()
+    assert (
+        await session.scalar(text("SELECT is_active FROM agent.courses WHERE id=1"))
+        is False
+    )
+    assert (
+        await session.scalar(
+            text("SELECT count(*) FROM agent.course_completions WHERE course_id=1")
+        )
+        == 3
+    )
+    await kurs.set_active(1, True)
+    assert await required() == {SKJENKE, GRONDAHLS}
+
+
+async def test_kurs32_link_preview_covers_both_courses_exemptions_and_pauses(session):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    kurs = CoursesService(CoursesRepository())
+    await session.execute(
+        text("INSERT INTO public.courses(id,name) VALUES(2,'Digital')")
+    )
+    await session.execute(
+        text(
+            "INSERT INTO public.groups(id,slug,name,is_active,active_through_semester) VALUES(4,'expo','Expo',true,20271)"
+        )
+    )
+    await kurs.set_requirement(2, 4, "on", manager=None, admin=True)
+    await kurs.set_requirement(1, 2, "off", manager=None, admin=True)
+    first = await kurs.get_course_detail(1, admin=True)
+    assert first.candidates[0].groups == ["Expo"]
+    await kurs.set_equivalence(2, 1, True)
+    other = await kurs.get_course_detail(2, admin=True)
+    assert other.equivalents[0].groups == ["Grøndahls", "Skjenkegruppen"]
+    await kurs.set_active(1, False)
+    other = await kurs.get_course_detail(2, admin=True)
+    assert not other.equivalents[0].groups
+    assert not other.equivalents[0].active
+    first = await kurs.get_course_detail(1, admin=True)
+    assert first.equivalents[0].groups == ["Expo"]
+
+
+async def test_kurs32_disabling_shared_requirement_only_changes_one_tree(session):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    kurs = CoursesService(CoursesRepository())
+    await session.execute(
+        text("UPDATE public.groups SET parent_group_id=NULL WHERE id=3")
+    )
+    await session.execute(
+        text("DELETE FROM public.course_completions WHERE volunteer_id=11")
+    )
+    await session.execute(
+        text(
+            "INSERT INTO public.volunteer_qualifications (volunteer_id,group_id,place_kind,status) VALUES (11,3,'skjenker','approved')"
+        )
+    )
+    await kurs.set_requirement(1, GRONDAHLS, "on", manager=None, admin=True)
+    leader = uuid4()
+    await session.execute(
+        text(
+            "INSERT INTO public.group_admin_memberships(auth_user_id,group_id,created_at) VALUES (:leader,1,now())"
+        ),
+        {"leader": leader},
+    )
+    await kurs.set_requirement(1, SKJENKE, "inherit", manager=leader)
+    service = _service()
+    await _setup_stjernesalen(service)
+    await service.save_group_settings(GroupSettings(GRONDAHLS, True, None), ADMIN)
+    await service.save_template(
+        Template(
+            None,
+            GRONDAHLS,
+            1,
+            "Kveld",
+            4,
+            time(22),
+            time(2),
+            True,
+            [PlaceKind.SKIFTLEDER, PlaceKind.SKJENKER],
+        ),
+        ADMIN,
+    )
+    await service.generate_shifts(GRONDAHLS, WEEK, FRIDAY, ADMIN)
+    pool = {
+        m.volunteer_id: m for m in await service.get_pool(STJERNESALEN, WEEK, ADMIN)
+    }
+    assert not pool[SARA].missing_courses
+    await service.place_volunteer((await _places(service))["skjenker1"], SARA, ADMIN)
+    other = {m.volunteer_id: m for m in await service.get_pool(GRONDAHLS, WEEK, ADMIN)}
+    assert [c.course_id for c in other[OLA].missing_courses] == [1]
+    week = await service.get_week(GRONDAHLS, WEEK, ADMIN)
+    with pytest.raises(ConfirmationRequiredError) as refused:
+        await service.place_volunteer(week.shifts[0].places[1].place_id, OLA, ADMIN)
+    assert [type(reason) for reason in refused.value.reasons] == [
+        PrerequisiteNotMetError
+    ]
+
+
+async def test_kurs32_parent_leader_and_equivalence_expiry(session):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    kurs = CoursesService(CoursesRepository())
+    leader = uuid4()
+    for actor in [None, leader]:
+        with pytest.raises(PermissionError):
+            await kurs.set_requirement(1, 2, "off", manager=actor)
+    await session.execute(
+        text(
+            "INSERT INTO public.group_admin_memberships (auth_user_id,group_id,created_at) VALUES (:id,1,now())"
+        ),
+        {"id": leader},
+    )
+    await kurs.set_requirement(1, 2, "off", manager=leader)
+    await kurs.set_requirement(1, 1, "off", manager=leader)
+    await kurs.set_requirement(1, 1, "on", manager=leader)
+    detail = await kurs.get_course_detail(1, manager=leader)
+    assert {g.group_id for g in detail.required_groups} == {1, 3}
+    assert [g.group_id for g in detail.exceptions] == [2]
+    await kurs.set_requirement(1, 2, "inherit", manager=leader)
+    await session.execute(
+        text("INSERT INTO public.courses (id,name) VALUES (2,'Digital')")
+    )
+    assert not await kurs.set_equivalence(1, 1, True)
+    await kurs.set_equivalence(2, 1, True)
+    service = _service()
+    await _setup_stjernesalen(service)
+    place = (await _places(service))["skjenker1"]
+    for year in (2001, 2030):
+        await kurs.create_course_completion(
+            course_id=2, volunteer_id=SARA, year=year, term=1
+        )
+        with pytest.raises(ConfirmationRequiredError):
+            await service.place_volunteer(place, SARA, ADMIN)
+    await kurs.create_course_completion(
+        course_id=2, volunteer_id=SARA, year=2026, term=2
+    )
+    await kurs.set_active(2, False)
+    pool = {
+        v.volunteer_id: v for v in await service.get_pool(STJERNESALEN, WEEK, ADMIN)
+    }
+    assert not pool[SARA].missing_courses
+    await service.place_volunteer(place, SARA, ADMIN)
+
+
 async def test_the_pool_is_the_same_in_a_week_without_shifts(session) -> None:
     service = _service()
     await _setup_stjernesalen(service)

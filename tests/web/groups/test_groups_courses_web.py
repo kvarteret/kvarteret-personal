@@ -229,13 +229,19 @@ class FakeCoursesService:
     async def list_courses(self, query: str | None = None, limit: int = 100) -> list[CourseListItem]:
         return [CourseListItem(4, "Fire safety", "Safety basics", datetime(2026, 3, 13, tzinfo=UTC))]
 
-    async def get_course_detail(self, course_id: int) -> CourseDetail | None:
+    async def overview(self, *, group_id, semester):
+        from app.domain.courses.models import CourseOverview, CourseSummary
+
+        return CourseOverview([CourseSummary(4,"Fire safety","Safety basics",True,1,None,["Bar"],[])], {7:"Bar"},2)
+
+    async def get_course_detail(self, course_id: int, *, manager=None, admin=False) -> CourseDetail | None:
         return CourseDetail(
             course_id=4,
             name="Fire safety",
             description="Safety basics",
             created_at=datetime(2026, 3, 13, tzinfo=UTC),
-            required_groups=[RequiredGroupItem(group_id=7, group_name="Bar")],
+            required_groups=[RequiredGroupItem(group_id=7, group_name="Bar",editable=admin,local=True)],
+            available=[RequiredGroupItem(8, "Other", editable=True)] if admin else [],
             recent_completions=[
                 CourseCompletionItem(
                     completion_id=11,
@@ -1029,3 +1035,70 @@ def test_board_rows_keep_source_and_contract_together(monkeypatch):
     assert 'data-contract="signed"' in represented and "Opplæring" in represented
     assert 'href="/groups/10"' in represented
     assert "2 besatte plasser" in board
+
+
+def test_course_management_controls_are_scoped():
+    app = create_app()
+    app.dependency_overrides[get_courses_service] = lambda: FakeCoursesService()
+    client = TestClient(app)
+    override_authenticated_user(app, make_authenticated_user(UserRole.GROUP_ADMIN))
+    page = client.get("/courses/4").text
+    assert "Deaktiver kurs" not in page and "Slett kurs" not in page
+    for path, data in (
+        ("status", {"active": "false"}),
+        ("equivalents", {"other": 5, "enabled": "true"}),
+    ):
+        assert client.post("/courses/4/" + path, data=data).status_code == 403
+    assert client.delete("/courses/4").status_code == 403
+    override_authenticated_user(app, make_authenticated_user())
+    page = client.get("/courses/4").text
+    assert "Deaktiver kurs" in page and "Likeverdige kurs" in page
+    assert "Fjern krav" in page and "Legg til gruppe" in page
+    assert "1 av 2" in client.get("/courses?group=7").text
+
+
+def test_kurs32_equivalence_preview_and_scoped_actions():
+    from app.domain.courses.models import CourseAlternative
+
+    class Settings(FakeCoursesService):
+        async def get_course_detail(self, course_id, **kwargs):
+            detail = await super().get_course_detail(course_id, **kwargs)
+            detail.candidates = [CourseAlternative(5, "Digital", True, ["Expo"])]
+            detail.equivalents = [CourseAlternative(6, "Earlier", False, [])]
+            return detail
+
+        async def set_requirement(self, course_id, group, mode, *, manager, admin):
+            self.target = (course_id, group, mode, manager, admin)
+            return True
+
+        async def set_equivalence(self, course_id, other, enabled):
+            self.link = (course_id, other, enabled)
+            return True
+
+    service = Settings()
+    app = create_app()
+    app.dependency_overrides[get_courses_service] = lambda: service
+    client = TestClient(app)
+    override_authenticated_user(app, make_authenticated_user())
+    page = client.get("/courses/4?alternative=5").text.split('id="equivalents"')[1]
+    assert "Expo" in page and "Bar" in page and "Inaktivt" in page
+    assert "Bekreft kobling" in page and "Bekreft fjerning" in page
+    response = client.post(
+        "/courses/4/equivalents",
+        data={"other": 5, "enabled": "true"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303 and service.link == (4, 5, True)
+    leader = make_authenticated_user(UserRole.GROUP_ADMIN)
+    override_authenticated_user(app, leader)
+    data = {"group": 7, "mode": "off"}
+    response = client.post("/courses/4/requirements", data=data, follow_redirects=False)
+    assert response.status_code == 303 and service.target == (
+        4,
+        7,
+        "off",
+        leader.auth_user_id,
+        False,
+    )
+    override_authenticated_user(app, make_authenticated_user(UserRole.VIEWER))
+    assert client.post("/courses/4/requirements", data=data).status_code == 403

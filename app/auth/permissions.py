@@ -24,7 +24,6 @@ from fastapi import Depends, HTTPException, Request, status
 from app.auth.models import AuthenticatedUser
 from app.auth.roles import UserRole
 
-
 # ── Permissions ───────────────────────────────────────────────────
 
 
@@ -49,6 +48,8 @@ class Permission(StrEnum):
     # Course management
     COURSE_READ = "course.read"
     COURSE_WRITE = "course.write"
+    COURSE_EDIT_RECORDS = "course.edit_records"
+    COURSE_GROUP_REQUIREMENTS = "course.group_requirements"
     COURSE_DELETE = "course.delete"
 
     # Admin account management
@@ -82,6 +83,8 @@ ROLES: dict[UserRole, frozenset[Permission]] = {
             Permission.APPLICATION_DELETE,
             Permission.GROUP_READ,
             Permission.COURSE_READ,
+            Permission.COURSE_EDIT_RECORDS,
+            Permission.COURSE_GROUP_REQUIREMENTS,
         ]
     ),
 }
@@ -108,7 +111,11 @@ class GrantRepositoryProtocol(Protocol):
 # ── Dependency ────────────────────────────────────────────────────
 
 
-def _get_current_user(request: Request) -> AuthenticatedUser | None:
+def has_permission(user: AuthenticatedUser, permission: Permission) -> bool:
+    return permission in ROLES.get(user.role, frozenset())
+
+
+def get_current_user(request: Request) -> AuthenticatedUser | None:
     return getattr(request.state, "current_user", None)
 
 
@@ -129,7 +136,7 @@ def require_permission(
     """
 
     async def check(
-        current_user: AuthenticatedUser | None = Depends(_get_current_user),
+        current_user: AuthenticatedUser | None = Depends(get_current_user),
     ) -> None:
         if current_user is None:
             raise HTTPException(
@@ -137,10 +144,7 @@ def require_permission(
                 detail="Authentication required.",
             )
 
-        user_role = current_user.role
-        allowed = ROLES.get(user_role, frozenset())
-
-        if permission not in allowed:
+        if not has_permission(current_user, permission):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Permission '{permission.value}' is required.",

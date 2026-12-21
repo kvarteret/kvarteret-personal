@@ -44,7 +44,7 @@ async def cached_group_options(groups_service: GroupsService) -> list:
 async def cached_course_options(courses_service: CoursesService) -> list:
     courses = _COURSE_OPTIONS_CACHE.get("all")
     if courses is None:
-        courses = await courses_service.list_courses(limit=200)
+        courses = await courses_service.list_courses(limit=200, include_inactive=True)
         _COURSE_OPTIONS_CACHE.set("all", courses)
     return courses
 
