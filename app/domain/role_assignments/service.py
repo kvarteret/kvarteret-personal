@@ -17,6 +17,7 @@ from app.domain.role_assignments.models import (
     DuplicateRoleAssignmentError,
     InvalidCourseCompletionError,
     InvalidRoleAssignmentError,
+    UnavailableAssignmentRoleError,
     RoleAssignmentNotFoundError,
     RoleAssignmentsError,
     VolunteerNotFoundError,
@@ -93,9 +94,7 @@ class RoleAssignmentsService:
         if not await self.repository.role_belongs_to_group(
             group_id=group_id, role_id=role_id
         ):
-            raise InvalidRoleAssignmentError(
-                "Selected name does not belong to the selected group."
-            )
+            raise UnavailableAssignmentRoleError(group_id, role_id)
         if await self.repository.role_assignment_exists(
             volunteer_id=volunteer_id,
             group_id=group_id,
@@ -136,9 +135,7 @@ class RoleAssignmentsService:
         if not await self.repository.role_belongs_to_group(
             group_id=group_id, role_id=role_id
         ):
-            raise InvalidRoleAssignmentError(
-                "Selected name does not belong to the selected group."
-            )
+            raise UnavailableAssignmentRoleError(group_id, role_id)
         if await self.repository.role_assignment_exists(
             volunteer_id=volunteer_id,
             group_id=group_id,

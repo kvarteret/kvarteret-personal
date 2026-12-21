@@ -32,7 +32,12 @@ class SubgroupQueries(SqlAlchemyRepository):
                 assignment_roles.c.id.label("role_id"),
                 assignment_roles.c.name.label("role_name"),
             )
-            .select_from(tree.outerjoin(assignment_roles, assignment_roles.c.group_id == tree.c.id))
+            .select_from(
+                tree.outerjoin(
+                    assignment_roles,
+                    (assignment_roles.c.group_id == tree.c.id) & assignment_roles.c.archived.is_(False),
+                )
+            )
             .where(tree.c.id != group_id)
             .order_by(tree.c.name.asc())
         )

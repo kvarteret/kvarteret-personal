@@ -63,8 +63,8 @@ from app.domain.shifts.tables import (
     shifts,
 )
 from app.domain.spotify.tables import integration_tokens
+from app.domain.audit.tables import domain_events
 from app.domain.volunteer_applications.tables import (
-    domain_events,
     volunteer_application_friend_invitations,
     volunteer_application_invites,
     volunteer_application_submissions,

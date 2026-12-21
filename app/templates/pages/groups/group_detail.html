@@ -111,7 +111,7 @@
                 <button class="inline-flex min-h-12 items-center justify-center bg-white px-5 font-semibold text-stone-900 shadow-md hover:bg-stone-50 disabled:cursor-not-allowed disabled:opacity-50" type="submit" {% if group.delete_blockers %}disabled{% endif %}>Slett gruppe</button>
               </form>
             </div>
-            {{ blocker_notice(group.delete_blockers) }}
+            {{ blocker_notice(blocker_messages(group.delete_blockers)) }}
           {% endif %}
         {% else %}
           <dl class="mt-5 grid gap-4">
@@ -147,12 +147,13 @@
                     {% endcall %}
                     <div class="flex flex-wrap items-end gap-3 lg:col-span-2">
                       <button class="app-button" type="submit">Lagre verv</button>
-                      <button class="app-button-secondary" formaction="/groups/{{ group.group_id }}/roles/{{ position.role_id }}?_method=DELETE" formmethod="post" onclick="return window.confirm('Slette dette vervet?');" type="submit" {% if position.delete_blockers %}disabled title="{{ position.delete_blockers | join(' ') }}"{% endif %}>Slett verv</button>
+                      <button class="app-button-secondary" formaction="/groups/{{ group.group_id }}/roles/{{ position.role_id }}/availability" formnovalidate name="action" type="submit" value="archive">Arkiver verv</button>
+                      <button class="app-button-secondary" formaction="/groups/{{ group.group_id }}/roles/{{ position.role_id }}?_method=DELETE" formmethod="post" onclick="return window.confirm('Slette dette vervet?');" type="submit" {% if position.delete_blockers %}disabled title="{{ blocker_messages(position.delete_blockers) | join(' ') }}"{% endif %}>Slett verv</button>
                     </div>
                   </form>
                 </div>
                 {% if position.delete_blockers %}
-                  <p class="mt-2 text-sm text-stone-500">{{ position.delete_blockers | join(" ") }}</p>
+                  <p class="mt-2 text-sm text-stone-500">{{ blocker_messages(position.delete_blockers) | join(" ") }}</p>
                 {% endif %}
               </div>
             {% else %}
@@ -163,6 +164,19 @@
           {% endfor %}
         </div>
         {% if can_manage_group %}
+          {% if group.archived_positions %}
+            <h2 class="mt-8 text-2xl font-medium tracking-tight text-stone-900">Arkiverte verv</h2>
+            {% for position in group.archived_positions %}
+              <form action="/groups/{{ group.group_id }}/roles/{{ position.role_id }}/availability" class="mt-5 flex flex-wrap items-center gap-3" method="post">
+                <span>{{ position.role_name or "Uten navn" }} · {{ position.pingvin_points }} pingvinpoeng</span>
+                <button class="app-button-secondary" name="action" type="submit" value="restore">Gjenopprett</button>
+                <button class="app-button-secondary" formaction="/groups/{{ group.group_id }}/roles/{{ position.role_id }}?_method=DELETE" onclick="return window.confirm('Slette dette vervet?');" type="submit" {% if position.delete_blockers %}disabled title="{{ blocker_messages(position.delete_blockers) | join(' ') }}"{% endif %}>Slett verv</button>
+              </form>
+              {% if position.delete_blockers %}
+                <p class="mt-2 text-sm text-stone-500">{{ blocker_messages(position.delete_blockers) | join(" ") }}</p>
+              {% endif %}
+            {% endfor %}
+          {% endif %}
           <form action="/groups/{{ group.group_id }}/roles" class="mt-5 grid gap-3 rounded-2xl bg-stone-100 p-4 lg:grid-cols-[minmax(0,1fr)_10rem]" method="post">
             {% call form_field("Nytt verv", "min-w-0") %}
               <input class="app-input" name="role_name" placeholder="For eksempel PR-ansvarlig" required type="text">

@@ -125,7 +125,10 @@ flowchart LR
         raTables[("role_assignments\nassignment_roles")]
     end
     subgraph volunteer_applications
-        vaTables[("volunteer_application_invites\n_submissions, friend invitations\ndomain_events")]
+        vaTables[("volunteer_application_invites\n_submissions, friend invitations")]
+    end
+    subgraph audit
+        auditTables[("domain_events")]
     end
     subgraph groups
         gTables[("groups")]

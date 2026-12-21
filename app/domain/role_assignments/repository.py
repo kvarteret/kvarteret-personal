@@ -93,12 +93,13 @@ class RoleAssignmentsRepository(SqlAlchemyRepository):
     async def role_belongs_to_group(self, *, group_id: int, role_id: int) -> bool:
         return bool(
             await self.fetch_scalar(
-                select(
-                    exists().where(
-                        assignment_roles.c.id == role_id,
-                        assignment_roles.c.group_id == group_id,
-                    )
+                select(assignment_roles.c.id)
+                .where(
+                    assignment_roles.c.id == role_id,
+                    assignment_roles.c.group_id == group_id,
+                    assignment_roles.c.archived.is_(False),
                 )
+                .with_for_update(read=True)
             )
         )
 

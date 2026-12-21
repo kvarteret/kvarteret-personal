@@ -37,6 +37,11 @@ class VolunteerApplicationConflictError(VolunteerApplicationsError):
     pass
 
 
+class UnavailableApplicationRoleError(VolunteerApplicationConflictError):
+    def __init__(self, group_id: int | None, role_id: int) -> None:
+        super().__init__(f"Application role {role_id} is not active in group {group_id}.")
+
+
 class VolunteerProspectIdempotencyConflictError(VolunteerApplicationConflictError):
     pass
 

@@ -30,7 +30,7 @@ volunteer_application_invites = Table(
     Column("source", Text, nullable=False),
     Column("status", Text, nullable=False),
     Column("initial_group_id", BigInteger),
-    Column("initial_role_id", BigInteger),
+    Column("initial_role_id", BigInteger, ForeignKey("public.assignment_roles.id", name="fk_invite_initial_role")),
     Column("first_choice_group_id", BigInteger),
     Column("second_choice_group_id", BigInteger),
     Column("first_choice_label", Text),
@@ -118,20 +118,6 @@ volunteer_application_submissions = Table(
     Column("studiested", Text),
     Column("bakgrunn", Text),
     Column("created_at", DateTime(timezone=True), nullable=False),
-)
-
-
-domain_events = Table(
-    "domain_events",
-    public_metadata,
-    Column("id", BigInteger, primary_key=True),
-    Column("event_type", Text, nullable=False),
-    Column("actor_user_account_id", BigInteger, nullable=True),
-    Column("subject_type", Text, nullable=False),
-    Column("subject_id", BigInteger, nullable=False),
-    Column("payload", JSON, nullable=False, server_default="{}"),
-    Column("occurred_at", DateTime(timezone=True), nullable=False),
-    Column("trace_id", Text),
 )
 
 
