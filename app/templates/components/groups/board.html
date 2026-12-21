@@ -1,0 +1,12 @@
+{% if directory and directory.board %}
+  <h3 class="mt-5 text-xl font-semibold">{{ directory.board.name }}</h3>
+  <p>{{ directory.board.people|length }} personer · {{ directory.filled_positions }} besatte plasser</p>
+  {% for person in directory.board.ordered %}
+    <div data-board-person="{{ person.volunteer_id }}" class="border-b border-stone-300 py-3">
+      <a href="/volunteers/{{ person.volunteer_id }}">{{ person.name }}</a>
+      <p>{{ person.assignments|map(attribute="role_name")|join(" · ") }}</p>
+      <small>{{ person.sources|join(" · ") }}</small>
+    </div>
+  {% endfor %}
+  {% for role, missing in directory.vacancies %}<p>{{ role or "Verv" }} · {{ missing }} ledig{% if missing > 1 %}e{% endif %}</p>{% endfor %}
+{% endif %}

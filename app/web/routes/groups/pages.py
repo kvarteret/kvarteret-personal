@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from app.dependencies import get_settings
+from app.domain.groups.directory import member_directory
+
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
@@ -73,6 +76,15 @@ async def groups_new(
     )
 
 
+def assignment_form_context() -> dict:
+    year, term = divmod(get_current_semester_code(), 10)
+    return {
+        "default_assignment_year": year,
+        "default_assignment_term": term,
+        "semester_term_options": SEMESTER_TERM_OPTIONS,
+    }
+
+
 @router.get("/groups/{group_id}")
 async def groups_detail(
     request: Request,
@@ -99,12 +111,11 @@ async def groups_detail(
             "current_user": current_user,
             "can_manage_group": can_manage,
             "group": group,
+            "directory": member_directory(group, get_settings(request).group_board),
             "group_options": [
                 option for option in group_options if option.group_id != group.group_id
             ],
-            "default_assignment_year": get_current_semester_code() // 10,
-            "default_assignment_term": get_current_semester_code() % 10,
-            "semester_term_options": SEMESTER_TERM_OPTIONS,
+            **assignment_form_context(),
             "assignment_error": request.query_params.get("assignment_error"),
         },
     )
