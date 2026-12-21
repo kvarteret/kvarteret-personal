@@ -24,7 +24,7 @@ from app.domain.volunteers.tables import (
     volunteer_photos,
     volunteer_records,
 )
-from app.shared.profile_completeness import missing_required_profile_fields
+from app.shared.profile_completeness import has_profile_photo, missing_required_profile_fields
 
 MAX_ROWS = 25
 
@@ -189,7 +189,7 @@ class AgentChatRepository(AgentSelectMixin):
             .where(volunteer_photos.c.volunteer_id == volunteer_id)
             .limit(1)
         )
-        has_photo = bool(photo_row and photo_row["sha1"] and photo_row["filetype"])
+        has_photo = bool(photo_row and has_profile_photo(photo_row["sha1"], photo_row["filetype"]))
         volunteer_missing_fields = missing_required_profile_fields(
             last_name=profile["last_name"],
             phone=profile["phone"],
@@ -231,7 +231,7 @@ class AgentChatRepository(AgentSelectMixin):
                 birth_date=row["sub_birth_date"],
                 address=row["sub_address"],
                 postal_code=row["sub_postal_code"],
-                has_photo=bool(row["sub_photo_sha1"] and row["sub_photo_filetype"]),
+                has_photo=has_profile_photo(row["sub_photo_sha1"], row["sub_photo_filetype"]),
             )
             profile_complete = (not volunteer_missing_fields) or (
                 row["full_profile_submitted_at"] is not None and not sub_missing

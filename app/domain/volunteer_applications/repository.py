@@ -48,7 +48,7 @@ from app.domain.volunteer_applications.models import (
     VolunteerProspectIdempotencyConflictError,
 )
 from app.shared.phone_numbers import normalize_phone_number
-from app.shared.profile_completeness import missing_required_profile_fields
+from app.shared.profile_completeness import has_profile_photo, missing_required_profile_fields
 from app.media_tokens import MediaTokenService
 from app.observability import current_trace_id
 
@@ -1131,7 +1131,6 @@ class VolunteerApplicationsRepository(SqlAlchemyRepository):
         friend_invitees = await self.list_friend_invitees(row["id"])
         status_history = await self.list_status_history(row["id"])
         linked_profile_missing_fields: tuple[str, ...] | None = None
-        linked_profile_complete = False
         if row["linked_volunteer_id"] is not None:
             linked_profile_missing_fields = missing_required_profile_fields(
                 last_name=row["linked_last_name"],
@@ -1139,11 +1138,10 @@ class VolunteerApplicationsRepository(SqlAlchemyRepository):
                 birth_date=row["linked_birth_date"],
                 address=row["linked_street_address"],
                 postal_code=row["linked_postal_code"],
-                has_photo=bool(
-                    row["linked_photo_sha1"] and row["linked_photo_filetype"]
+                has_photo=has_profile_photo(
+                    row["linked_photo_sha1"], row["linked_photo_filetype"]
                 ),
             )
-            linked_profile_complete = not linked_profile_missing_fields
         return VolunteerApplicationDetail(
             registration_id=row["id"],
             token=row["token"],
@@ -1189,7 +1187,6 @@ class VolunteerApplicationsRepository(SqlAlchemyRepository):
             promoted_at=row["promoted_at"],
             trial_assignment_id=row["trial_assignment_id"],
             owns_volunteer_profile=row["owns_volunteer_profile"],
-            linked_profile_complete=linked_profile_complete,
             linked_profile_missing_fields=linked_profile_missing_fields,
             invited_by=invited_by,
             friend_invitees=friend_invitees,

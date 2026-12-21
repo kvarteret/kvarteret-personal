@@ -12,6 +12,7 @@ from app.domain.volunteer_applications.state_machine import (
     ApplicationState,
 )
 from app.shared.profile_completeness import (
+    has_profile_photo,
     missing_profile_field_labels,
     missing_required_profile_fields,
 )
@@ -244,9 +245,12 @@ class VolunteerApplicationDetail:
     status_history: list["VolunteerApplicationStatusEvent"] | None = None
     origin_trace_id: str | None = None
     owns_volunteer_profile: bool = False
-    linked_profile_complete: bool = False
     linked_profile_missing_fields: tuple[str, ...] | None = None
     registration_ids: tuple[int, ...] = ()
+
+    @property
+    def linked_profile_complete(self) -> bool:
+        return self.linked_profile_missing_fields == ()
 
     @property
     def missing_profile_fields(self) -> tuple[str, ...]:
@@ -259,7 +263,7 @@ class VolunteerApplicationDetail:
             birth_date=self.birth_date,
             address=self.address,
             postal_code=self.postal_code,
-            has_photo=self.photo_sha1 is not None and self.photo_filetype is not None,
+            has_photo=has_profile_photo(self.photo_sha1, self.photo_filetype),
         )
         if self.submitted and not app_missing:
             return ()

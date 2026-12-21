@@ -21,6 +21,7 @@ from app.domain.mobile_card.tables import (
 from app.domain.role_assignments.tables import assignment_roles, role_assignments
 from app.domain.volunteer_applications.models import (
     PublicProspectRegistrationInput,
+    VolunteerApplicationConflictError,
     VolunteerApplicationFieldConflictError,
     VolunteerApplicationSubmissionInput,
 )
@@ -436,7 +437,10 @@ async def test_access_code_remains_attached_to_issuing_trial(stack):
         await mobile.create_session("applicant@example.com", "123456")
 
 
-async def test_complete_linked_volunteer_profile_allows_promotion_without_overwriting(stack):
+@pytest.mark.parametrize("submission", ["none", "partial", "stale"])
+async def test_complete_linked_volunteer_profile_allows_promotion_without_overwriting(
+    stack, submission
+):
     session, service, repo, _ = stack
     detail = await service.create_public_prospect_registration(signup(first="fest"))
     await service.mark_contacted(detail.registration_id)
@@ -446,6 +450,14 @@ async def test_complete_linked_volunteer_profile_allows_promotion_without_overwr
     assert trial.submitted is False
     assert trial.profile_complete is False
     assert trial.missing_profile_fields == ("birth_date", "address", "postal_code", "photo")
+
+    if submission == "partial":
+        await complete_profile(session, detail.registration_id)
+        await session.execute(
+            update(volunteer_application_submissions)
+            .where(volunteer_application_submissions.c.invite_id == detail.registration_id)
+            .values(photo_filetype="  ")
+        )
 
     # Complete the linked volunteer profile directly (without submitting /apply/{token}).
     await session.execute(
@@ -465,7 +477,7 @@ async def test_complete_linked_volunteer_profile_allows_promotion_without_overwr
     assert refreshed_without_photo.profile_complete is False
     assert refreshed_without_photo.missing_profile_fields == ("photo",)
     assert refreshed_without_photo.missing_profile_field_labels == ("profilbilde",)
-    with pytest.raises(Exception, match="Missing: profile photo"):
+    with pytest.raises(VolunteerApplicationConflictError, match="Missing: profile photo"):
         await service.approve_volunteer_application(
             detail.registration_id, accepted_role_id=22
         )
@@ -477,6 +489,8 @@ async def test_complete_linked_volunteer_profile_allows_promotion_without_overwr
             filetype="jpg",
         )
     )
+    if submission == "stale":
+        await complete_profile(session, detail.registration_id)
     refreshed = await repo.get_volunteer_application_detail(detail.registration_id)
     assert refreshed is not None
     assert refreshed.linked_profile_complete is True
@@ -500,6 +514,7 @@ async def test_complete_linked_volunteer_profile_allows_promotion_without_overwr
     assert person["birth_date"] == date(2000, 5, 17)
     assert person["street_address"] == "Olav Kyrres gate 49"
     assert person["postal_code"] == "5015"
+    assert await session.scalar(select(volunteer_photos.c.sha1)) == "linkedphoto"
     final_detail = await repo.get_volunteer_application_detail(detail.registration_id)
     assert final_detail is not None
     assert final_detail.status == "volunteer"

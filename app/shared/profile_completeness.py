@@ -25,6 +25,10 @@ PROFILE_FIELD_LABELS_EN: dict[str, str] = {
 }
 
 
+def has_profile_photo(sha1: str | None, filetype: str | None) -> bool:
+    return bool(sha1 and sha1.strip() and filetype and filetype.strip())
+
+
 def missing_required_profile_fields(
     *,
     last_name: str | None,
@@ -44,8 +48,7 @@ def missing_required_profile_fields(
         missing.append("birth_date")
     if not (address and address.strip()):
         missing.append("address")
-    cleaned_postal = postal_code.strip() if postal_code else ""
-    if not (len(cleaned_postal) == 4 and cleaned_postal.isdigit()):
+    if not (postal_code and len(postal_code) == 4 and postal_code.isdigit()):
         missing.append("postal_code")
     if not has_photo:
         missing.append("photo")

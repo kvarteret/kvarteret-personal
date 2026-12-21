@@ -835,9 +835,10 @@ class VolunteerApplicationsService(VolunteerApplicationsQueries):
             detail.promoted_volunteer_id
             or await repository.find_volunteer_id_by_email(detail.email)
         )
+        # A submission may be stale or incomplete even when marked submitted.
+        # Never replay it over a complete canonical profile.
         if linked_id is not None and (
-            not detail.owns_volunteer_profile
-            or (detail.linked_profile_complete and not detail.submitted)
+            not detail.owns_volunteer_profile or detail.linked_profile_complete
         ):
             volunteer_id, _ = await self.volunteer_creator.add_application_assignment(
                 volunteer_id=linked_id,
