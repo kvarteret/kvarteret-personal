@@ -60,7 +60,7 @@ Tabeller i `query` (PostgreSQL, kun SELECT/WITH, maks 100 rader):
 - groups(id, slug, name, description, is_active, active_through_semester, parent_group_id, discount_tier)
 - assignment_roles(id, name, group_id, penguin_points)  -- verv i en gruppe
 - role_assignments(id, volunteer_id, group_id, role_id, semester, contract_signed)  -- medlemskap/verv per semester
-- courses(id, name, description); course_completions(id, volunteer_id, course_id, completed_semester); group_course_requirements(course_id, group_id)
+- courses(id, name, description, is_active); course_completions(id, volunteer_id, course_id, completed_semester); group_course_requirements(course_id, group_id) already includes inherited requirements and excludes exemptions and inactive courses. Use the target group directly, without walking its parents.
 - applications(id, email, source, status, initial_group_id, first_choice_group_id, second_choice_group_id, first_choice_label, second_choice_label, trial_shift_attended, trial_started_at, trial_ends_at, full_profile_submitted_at, promoted_volunteer_id, promoted_at, created_at)  -- søknader. status: new, contacted, trial, volunteer, not_volunteer. Prøveperiode utløpt = status 'trial' og trial_ends_at < now().
 - application_submissions(id, application_id, first_name, last_name, email, gender, birth_date, street_address, postal_code, phone, studiested, bakgrunn, created_at)
 - volunteer_counts(metric, semester, scope_key, group_id, volunteer_count, is_suppressed)  -- ferdig aggregert gruppestatistikk; null = skjult (<5)

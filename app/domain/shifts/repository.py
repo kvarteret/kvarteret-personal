@@ -15,7 +15,8 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.db.repository import SqlAlchemyRepository
 from app.domain.admin_accounts.tables import group_admin_memberships, user_accounts
-from app.domain.courses.tables import course_completions, courses, group_course_requirements
+from app.shared.course_requirements import requirement_source
+from app.domain.courses.tables import course_equivalences, course_completions, courses, group_course_requirements
 from app.domain.groups.tables import groups
 from app.domain.qualifications.tables import volunteer_qualifications
 from app.domain.role_assignments.tables import role_assignments
@@ -229,24 +230,39 @@ class ShiftsRepository(SqlAlchemyRepository):
         )
         return await self.fetch_all_mappings(stmt)
 
-    async def required_courses(self, group_ids: set[int]) -> list[Row]:
-        stmt = (
-            select(courses.c.id, courses.c.name)
-            .join(group_course_requirements, group_course_requirements.c.course_id == courses.c.id)
-            .where(group_course_requirements.c.group_id.in_(group_ids))
-            .distinct()
+    async def required_courses(self, group_ids: list[int]) -> list[Row]:
+        req = group_course_requirements
+        rows = await self.fetch_all_mappings(
+            select(courses.c.id, courses.c.name, req.c.group_id, req.c.required)
+            .join(req, req.c.course_id == courses.c.id)
+            .where(req.c.group_id.in_(group_ids), courses.c.is_active)
+            .order_by(courses.c.name, courses.c.id)
         )
-        return await self.fetch_all_mappings(stmt)
+        settings: dict[int, dict[int, bool]] = {}
+        for row in rows:
+            settings.setdefault(row["id"], {})[row["group_id"]] = row["required"]
+        return [row for row in rows if row["required"] and
+                row["group_id"] == requirement_source(group_ids, settings[row["id"]])]
 
     async def completions(self, volunteer_ids: set[int], course_ids: set[int]) -> list[Row]:
         if not volunteer_ids or not course_ids:
             return []
         c = course_completions
-        return await self.fetch_all_mappings(
-            select(c.c.volunteer_id, c.c.course_id, c.c.completed_semester).where(
-                c.c.volunteer_id.in_(volunteer_ids), c.c.course_id.in_(course_ids)
-            )
+        # Project direct alternatives onto the required ID for this check only.
+        # Every option still uses the actual completion semester.
+        pair = course_equivalences.c
+        stmt = select(c.c.volunteer_id, c.c.course_id, c.c.completed_semester).where(
+            c.c.volunteer_id.in_(volunteer_ids), c.c.course_id.in_(course_ids)
         )
+        alternatives = [
+            select(c.c.volunteer_id, required.label("course_id"), c.c.completed_semester)
+            .join_from(c, course_equivalences, c.c.course_id == alternative)
+            .where(c.c.volunteer_id.in_(volunteer_ids), required.in_(course_ids))
+            for required, alternative in (
+                (pair.first_id, pair.second_id), (pair.second_id, pair.first_id)
+            )
+        ]
+        return await self.fetch_all_mappings(stmt.union_all(*alternatives))
 
     async def lock_volunteers(self, volunteer_ids: set[int]) -> None:
         """One change at a time to where these people are placed, until the transaction ends. The

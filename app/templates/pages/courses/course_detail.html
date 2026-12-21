@@ -2,13 +2,13 @@
 {% from "components/shared/ui_macros.html" import blocker_notice, form_field, history_back_button, page_header, volunteer_picker_card %}
 
 {% block page_content %}
-  <section class="grid gap-7">
+  <section class="grid min-w-0 gap-7">
     {% call page_header("Kursdetaljer", course.name, course.description or "Ingen beskrivelse") %}
       {{ history_back_button('/courses', 'Tilbake til kurs') }}
     {% endcall %}
 
     <div class="grid gap-6 xl:grid-cols-2">
-      <section class="app-panel">
+      <section class="app-panel min-w-0">
         {% if can_manage_course %}
           <form action="/courses/{{ course.course_id }}?_method=PATCH" class="grid gap-4" method="post">
             <h2 class="text-2xl font-medium tracking-tight text-stone-900">Kursdetaljer</h2>
@@ -22,30 +22,40 @@
               <button class="app-button" type="submit">Lagre kurs</button>
             </div>
           </form>
+        {% endif %}
+        <section class="scroll-mt-56 mt-6 grid gap-3 border-t border-stone-400 pt-5" id="status">
+          <h2 class="text-2xl font-medium">{{ 'Aktivt kurs' if course.active else 'Inaktivt kurs' }}</h2>
+          <p class="text-sm text-stone-600">Inaktive kurs tar ikke imot nye registreringer og stiller ingen krav i Skiftlista. Tidligere fullføringer teller fortsatt for likeverdige kurs.</p>
+          {% if is_admin %}
+            <details>
+              <summary class="cursor-pointer font-semibold underline">{{ 'Deaktiver kurs' if course.active else 'Aktiver kurs' }}</summary>
+              <p class="my-3">Dette gjelder hele Kvarteret. {{ 'Krav settes på pause' if course.active else 'Krav trer i kraft igjen' }}{% if course.required_groups %} for {{ course.required_groups|map(attribute='group_name')|join(', ') }}{% endif %}.</p>
+              <form method="post" action="/courses/{{ course.course_id }}/status">
+                <button class="app-button-secondary" type="submit" name="active" value="{{ 'false' if course.active else 'true' }}">Bekreft {{ 'deaktivering' if course.active else 'aktivering' }}</button>
+              </form>
+            </details>
+          {% endif %}
+        </section>
+        {% include "pages/courses/course_settings.html" %}
+        {% if can_delete %}
+        <details class="mt-8 border-t border-stone-400 pt-4">
+          <summary class="cursor-pointer text-sm font-semibold">Slett kurs permanent</summary>
           <div class="mt-3 flex flex-wrap gap-3">
             <form action="/courses/{{ course.course_id }}?_method=DELETE" method="post" hx-confirm="Slette dette kurset?">
               <button class="inline-flex min-h-12 items-center justify-center bg-white px-5 font-semibold text-stone-900 shadow-md hover:bg-stone-50 disabled:cursor-not-allowed disabled:opacity-50" type="submit" {% if course.delete_blockers %}disabled{% endif %}>Slett kurs</button>
             </form>
           </div>
           {{ blocker_notice(course.delete_blockers) }}
+        </details>
         {% endif %}
-
-        <h2 class="mt-8 text-2xl font-medium tracking-tight text-stone-900">Påbudte grupper</h2>
-        <div class="mt-5 grid gap-3">
-          {% for group in course.required_groups %}
-            <a class="border-b border-stone-300 pb-3 text-stone-800 no-underline transition hover:text-kvarteret-red" href="/groups/{{ group.group_id }}">{{ group.group_name }}</a>
-          {% else %}
-            <p class="text-sm text-stone-600">Ingen gruppekrav funnet.</p>
-          {% endfor %}
-        </div>
       </section>
 
-      <section class="app-panel">
+      <section class="app-panel min-w-0">
         <div class="mb-5 flex items-center justify-between gap-3">
           <h2 class="text-2xl font-medium tracking-tight text-stone-900">Kursfullføringer</h2>
-          <span class="app-badge">{{ course.recent_completions|length }} rader</span>
+          <span class="app-badge">{{ course.recent_completions|length }} siste</span>
         </div>
-        {% if can_manage_course %}
+        {% if can_manage_course and course.active %}
           {% call volunteer_picker_card(
             '/courses/' ~ course.course_id ~ '/completions',
             url_for('volunteer_search_typeahead_options'),

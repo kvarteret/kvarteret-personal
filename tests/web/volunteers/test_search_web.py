@@ -18,7 +18,7 @@ class FakeGroupsService:
 
 
 class FakeCoursesService:
-    async def list_courses(self, query: str | None = None, limit: int = 200):
+    async def list_courses(self, query: str | None = None, limit: int = 200, *, include_inactive: bool = False):
         return [CourseListItem(4, "Fire safety", "Safety basics", datetime(2026, 3, 13, tzinfo=UTC))]
 
 

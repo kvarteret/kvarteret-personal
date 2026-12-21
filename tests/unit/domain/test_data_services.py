@@ -640,7 +640,7 @@ async def test_courses_service_list_uses_database_query(monkeypatch) -> None:
             }
         ]
 
-    monkeypatch.setattr(service.repository, "fetch_all_mappings", fake_fetch_all_mappings)
+    monkeypatch.setattr(service, "fetch_all_mappings", fake_fetch_all_mappings)
 
     rows = await service.list_courses(query="ordens", limit=15)
 

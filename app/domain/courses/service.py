@@ -1,25 +1,24 @@
 from __future__ import annotations
 
-import logging
-from time import perf_counter
 from typing import Protocol
+from uuid import UUID
 
-from app.observability import log_operation_timing
-from app.shared.semester import format_semester_code
-
-from app.domain.courses.models import (
-    CourseCompletionItem,
-    CourseDetail,
-    CourseListItem,
-    RequiredGroupItem,
-)
 from app.domain.courses.errors import (
     CourseCompletionNotFoundError,
     CourseDeleteBlockedError,
     DuplicateCourseCompletionError,
     InvalidCourseCompletionError,
 )
+from app.domain.courses.models import (
+    CourseCompletionItem,
+    CourseDetail,
+    CourseListItem,
+    CourseOverview,
+    RequiredGroupItem,
+)
+from app.domain.courses.queries import CoursesQueries, lineage
 from app.domain.courses.repository import CoursesRepository
+from app.shared.semester import format_semester_code
 
 # Re-export for backward compatibility with existing imports
 __all__ = [
@@ -35,14 +34,34 @@ __all__ = [
     "RequiredGroupItem",
 ]
 
-logger = logging.getLogger("app.performance")
-
 
 class CoursesServiceProtocol(Protocol):
+    async def overview(
+        self, *, group_id: int | None, semester: int
+    ) -> CourseOverview: ...
+    async def set_active(self, course_id: int, active: bool) -> bool: ...
+    async def set_equivalence(
+        self, course_id: int, other: int, enabled: bool
+    ) -> bool: ...
+    async def set_requirement(
+        self,
+        course_id: int,
+        group: int,
+        mode: str,
+        *,
+        manager: UUID | None,
+        admin: bool = False,
+    ) -> bool: ...
     async def list_courses(
-        self, query: str | None = None, limit: int = 100
+        self,
+        query: str | None = None,
+        limit: int = 100,
+        *,
+        include_inactive: bool = False,
     ) -> list[CourseListItem]: ...
-    async def get_course_detail(self, course_id: int) -> CourseDetail | None: ...
+    async def get_course_detail(
+        self, course_id: int, *, manager: UUID | None = None, admin: bool = False
+    ) -> CourseDetail | None: ...
     async def create_course(self, *, name: str, description: str | None) -> int: ...
     async def update_course(
         self, course_id: int, *, name: str, description: str | None
@@ -64,26 +83,38 @@ class CoursesServiceProtocol(Protocol):
     ) -> None: ...
 
 
-class CoursesService:
+class CoursesService(CoursesQueries):
+    async def set_equivalence(self, course_id: int, other: int, enabled: bool) -> bool:
+        if course_id == other:
+            return False
+        return await self.repository.write_pair(*sorted((course_id, other)), enabled)
+
+    async def set_requirement(
+        self,
+        course_id: int,
+        group: int,
+        mode: str,
+        *,
+        manager: UUID | None,
+        admin: bool = False,
+    ) -> bool:
+        if mode not in {"inherit", "on", "off"}:
+            raise ValueError(mode)
+        parents = {r["id"]: r["parent_group_id"] for r in await self.group_tree()}
+        if group not in parents:
+            return False
+        if not admin and (
+            manager is None
+            or not set(lineage(group, parents)) & await self.repository.managed(manager)
+        ):
+            raise PermissionError
+        return await self.repository.write_requirement(course_id, group, mode)
+
+    async def set_active(self, course_id: int, active: bool) -> bool:
+        return await self.repository.set_active(course_id, active)
+
     def __init__(self, repository: CoursesRepository) -> None:
         self.repository = repository
-
-    async def list_courses(
-        self, query: str | None = None, limit: int = 100
-    ) -> list[CourseListItem]:
-        return await self.repository.list_courses(query=query, limit=limit)
-
-    async def get_course_detail(self, course_id: int) -> CourseDetail | None:
-        started_at = perf_counter()
-        try:
-            return await self.repository.get_course_detail(course_id)
-        finally:
-            log_operation_timing(
-                logger,
-                operation="courses.detail",
-                started_at=started_at,
-                details={"course_id": course_id},
-            )
 
     async def create_course(self, *, name: str, description: str | None) -> int:
         return await self.repository.create_course(name=name, description=description)
@@ -144,9 +175,7 @@ class CoursesService:
         existing_ids = await self.repository.list_existing_volunteer_ids(
             normalized_volunteer_ids
         )
-        missing = [
-            vid for vid in normalized_volunteer_ids if vid not in existing_ids
-        ]
+        missing = [vid for vid in normalized_volunteer_ids if vid not in existing_ids]
         if missing:
             raise InvalidCourseCompletionError("Selected volunteer was not found.")
         dupes = await self.repository.list_existing_course_completion_volunteer_ids(
@@ -168,7 +197,7 @@ class CoursesService:
         self, *, course_id: int, completion_id: int
     ) -> None:
         row = await self.repository.find_completion(completion_id=completion_id)
-        if not row or row["id_kurs"] != course_id:
+        if not row or row["course_id"] != course_id:
             raise CourseCompletionNotFoundError(
                 f"Course completion {completion_id} was not found."
             )
