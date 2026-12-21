@@ -1274,6 +1274,50 @@ async def test_cancelled_shift_leaves_earlier_draft_wish_unchanged(session, publ
     assert [(r["shift_id"], r["answer"]) for r in rows] == [(draft, WishAnswer.CAN.value)]
 
 
+async def _start_trial(session) -> None:
+    await session.execute(text('''
+        INSERT INTO public.volunteer_application_invites
+            (token, email, source, status, trial_shift_attended, trial_started_at, trial_ends_at,
+             promoted_volunteer_id, trial_assignment_id, created_at)
+        SELECT 'trial-04', 'trial04@example.invalid', 'test', 'trial', false,
+               '2027-01-03 12:00+01', '2027-01-25 12:00+01', 10, id, now()
+        FROM public.role_assignments WHERE volunteer_id = 10
+    '''))
+
+
+@pytest.mark.parametrize("previous_can", [False, True])
+async def test_published_trial_saves_cannot_without_a_want(session, previous_can) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    shift = (await _places(service))["shift"]
+    kari = Actor(uuid4(), volunteer_id=KARI)
+    await _start_trial(session)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    if previous_can:
+        await service.set_wishes(KARI, [(shift, WishAnswer.CAN)], kari)
+
+    await service.set_wishes(KARI, [(shift, WishAnswer.CANNOT)], kari)
+    rows = await service.repository.wishes({KARI}, [shift])
+    assert [row["answer"] for row in rows] == [WishAnswer.CANNOT.value]
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_published_trial_cannot_respects_shift_state(session, cancelled) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    shift = (await _places(service))["shift"]
+    kari = Actor(uuid4(), volunteer_id=KARI)
+    await _start_trial(session)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    if cancelled:
+        await service.repository.cancel_shift(shift)
+    else:
+        service = ShiftsService(ShiftsRepository(), clock=lambda: at(15, 20))
+    with pytest.raises(ShiftCancelledError if cancelled else ShiftStartedError):
+        await service.set_wishes(KARI, [(shift, WishAnswer.CANNOT)], kari)
+    assert await service.repository.wishes({KARI}, [shift]) == []
+
+
 @pytest.mark.parametrize("published", [True, False])
 async def test_cancelled_shift_refuses_can_but_allows_withdrawal(session, published) -> None:
     service = _service()
@@ -1281,14 +1325,7 @@ async def test_cancelled_shift_refuses_can_but_allows_withdrawal(session, publis
     shift = (await _places(service))["shift"]
     kari = Actor(uuid4(), volunteer_id=KARI)
     if published:
-        await session.execute(text('''
-            INSERT INTO public.volunteer_application_invites
-                (token, email, source, status, trial_shift_attended, trial_started_at, trial_ends_at,
-                 promoted_volunteer_id, trial_assignment_id, created_at)
-            SELECT 'trial-04', 'trial04@example.invalid', 'test', 'trial', false,
-                   '2027-01-03 12:00+01', '2027-01-25 12:00+01', 10, id, now()
-            FROM public.role_assignments WHERE volunteer_id = 10
-        '''))
+        await _start_trial(session)
         await service.publish_week(STJERNESALEN, WEEK, ADMIN)
         await service.set_wishes(KARI, [(shift, WishAnswer.CAN)], kari)
     await service.set_wishes(KARI, [(shift, WishAnswer.WANT)], kari)

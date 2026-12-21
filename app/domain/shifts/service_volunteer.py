@@ -27,6 +27,7 @@ from app.domain.shifts.facts import (
     oslo_day,
     semester_of,
     span_of,
+    trial_for,
 )
 from app.domain.shifts.models import (
     Actor,
@@ -440,9 +441,12 @@ class VolunteerMixin(ShiftsServiceBase):
         self._require_self(actor, volunteer_id)
         shifts, published, wants, access = await self._lock_wish_selection(volunteer_id, answers)
         now = self._clock()
+        trial_shifts = {
+            sid for sid in published if trial_for(access.trials, shifts[sid], access.tree) is not None
+        }
         asking = [
             shifts[sid] for sid, answer in answers
-            if sid in published and WishAnswer(answer) is not WishAnswer.CANNOT
+            if sid in published and (WishAnswer(answer) is not WishAnswer.CANNOT or sid in trial_shifts)
         ]
         facts = None
         if asking:
@@ -457,14 +461,14 @@ class VolunteerMixin(ShiftsServiceBase):
             if shift_id not in published:
                 if shift["cancelled"] and answer is not WishAnswer.CANNOT:
                     raise ShiftCancelledError()
-            elif answer is WishAnswer.CANNOT:
-                # Only an explicit want counts, including one saved during planning.
-                if shift_id not in wants:
-                    continue
+            elif answer is WishAnswer.CANNOT and shift_id in wants:
                 wants.remove(shift_id)
+            elif answer is WishAnswer.CANNOT and shift_id not in trial_shifts:
+                # Outside a Trial, cannot only withdraws a stored want after publication.
+                continue
             else:
                 assert facts is not None
-                in_trial = facts.trial(volunteer_id, shift) is not None
+                in_trial = shift_id in trial_shifts
                 if not in_trial and (facts.trials.get(volunteer_id) or answer is WishAnswer.CAN):
                     raise WeekPublishedError()
                 if not self._may_ask(facts, volunteer_id, shift):
