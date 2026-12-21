@@ -1,5 +1,8 @@
 """Archive through Personal's management forms on isolated PostgreSQL."""
 
+import asyncio
+import re
+
 import httpx
 import pytest
 import pytest_asyncio
@@ -151,8 +154,20 @@ async def test_transfer_requires_explicit_active_replacement(client, e2e_engine)
     assert '<option value="">Velg aktivt verv' in preview
     assert '<option value="12">Barista' in preview
     assert 'value="11"' not in preview and 'value="13"' not in preview
-    data = {"target_semester": 20271, "volunteer_ids": 10}
-    for role, expected in [("", 422), ("11", 409), ("13", 409), ("12", 303)]:
+    assert 'name="source_semester" type="hidden" value="20262"' in preview
+    data = {
+        "source_semester": 20262,
+        "source_rows": re.findall(r'name="source_rows" type="hidden" value="([^"]+)"', preview),
+        "target_semester": 20271,
+        "volunteer_ids": 10,
+    }
+    async with e2e_engine.begin() as conn:
+        await conn.execute(text("""
+            INSERT INTO volunteer_qualifications (volunteer_id, group_id, place_kind, status)
+            VALUES (10, 1, 'skjenker', 'approved')
+        """))
+    assert (await http.post(TRANSFER, data=data)).status_code == 422
+    for role, expected in [("", 422), ("11", 409), ("13", 409), ("999", 409), ("12", 303), ("12", 303)]:
         result = await http.post(TRANSFER, data={**data, "role_ids": role})
         assert result.status_code == expected
         if expected == 409:
@@ -161,6 +176,9 @@ async def test_transfer_requires_explicit_active_replacement(client, e2e_engine)
                 == "Velg et aktivt verv i gruppen for hver frivillig."
             )
     async with e2e_engine.connect() as conn:
+        assert (await conn.execute(text("""
+            SELECT place_kind, status FROM volunteer_qualifications ORDER BY place_kind
+        """))).all() == [("skiftleder", "approved"), ("skjenker", "approved")]
         assert (
             await conn.execute(
                 text("""
@@ -209,7 +227,18 @@ async def test_replacing_with_another_carried_role_does_not_duplicate_it(
         """)
         )
     assert (await http.post(CHANGE, data={"action": "archive"})).status_code == 303
-    data = {"target_semester": 20271, "volunteer_ids": [10, 10], "role_ids": [12, 12]}
+    preview = (await http.get(TRANSFER + "?source_semester=20262&target_semester=20271")).text
+    data = {
+        "source_semester": 20262,
+        "source_rows": re.findall(r'name="source_rows" type="hidden" value="([^"]+)"', preview),
+        "target_semester": 20271,
+        "volunteer_ids": [10, 10],
+        "role_ids": [12, 12],
+    }
+    invalid = {**data, "role_ids": [12, 13]}
+    assert (await http.post(TRANSFER, data=invalid)).status_code == 409
+    async with e2e_engine.connect() as conn:
+        assert not await conn.scalar(text("SELECT count(*) FROM role_assignments WHERE semester = 20271"))
     assert (await http.post(TRANSFER, data=data)).status_code == 303
     async with e2e_engine.connect() as conn:
         assert (
@@ -334,3 +363,151 @@ async def test_invitation_and_deletion_serialize(client, e2e_engine, invite_firs
                     await second()
         finally:
             reset_request_session(token)
+
+
+async def test_transfer_rechecks_full_source_before_writing(client, e2e_engine):
+    http, user = client
+    preview = await http.get(TRANSFER + "?source_semester=20262&target_semester=20271")
+    assert preview.status_code == 200
+    async with e2e_engine.connect() as conn:
+        history = await conn.scalar(text("SELECT id FROM role_assignments WHERE semester = 20262"))
+    data = {
+        "source_semester": 20262,
+        "target_semester": 20271,
+        "volunteer_ids": 10,
+        "source_rows": f"{history}:11",
+        "role_ids": 11,
+    }
+    user.role = UserRole.VIEWER
+    assert (await http.post(TRANSFER, data=data)).status_code == 403
+    user.role = UserRole.GROUP_ADMIN
+    outsider = {**data, "volunteer_ids": 20}
+    assert (await http.post(TRANSFER, data=outsider)).status_code == 409
+    assert (await http.post(TRANSFER, data={**data, "role_ids": 12})).status_code == 409
+    async with e2e_engine.begin() as conn:
+        await conn.execute(text("""
+            INSERT INTO role_assignments (group_id, volunteer_id, role_id, semester, contract_signed)
+            VALUES (1, 20, 12, 20262, true)
+        """))
+    assert (await http.post(TRANSFER, data=data)).status_code == 409
+    async with e2e_engine.begin() as conn:
+        await conn.execute(text("DELETE FROM role_assignments WHERE volunteer_id = 10 AND semester = 20262"))
+    assert (await http.post(TRANSFER, data=data)).status_code == 409
+    async with e2e_engine.connect() as conn:
+        assert not await conn.scalar(text("SELECT count(*) FROM role_assignments WHERE semester = 20271"))
+
+
+async def test_missing_source_role_still_requires_a_choice(client, e2e_engine):
+    http, _ = client
+    async with e2e_engine.begin() as conn:
+        await conn.execute(text("UPDATE role_assignments SET role_id = NULL WHERE semester = 20262"))
+    preview = (await http.get(TRANSFER + "?source_semester=20262&target_semester=20271")).text
+    assert 'name="role_ids" required' in preview
+    data = {
+        "source_semester": 20262,
+        "source_rows": re.findall(r'name="source_rows" type="hidden" value="([^"]+)"', preview),
+        "target_semester": 20271,
+        "volunteer_ids": 10,
+    }
+    assert (await http.post(TRANSFER, data=data)).status_code == 422
+    assert (await http.post(TRANSFER, data={**data, "role_ids": 12})).status_code == 303
+
+
+async def _transfer_form(http, roles):
+    preview = (await http.get(TRANSFER + "?source_semester=20262&target_semester=20271")).text
+    return preview, {
+        "source_semester": 20262,
+        "target_semester": 20271,
+        "source_rows": re.findall(r'name="source_rows" type="hidden" value="([^"]+)"', preview),
+        "volunteer_ids": re.findall(r'name="volunteer_ids" type="hidden" value="(\d+)"', preview),
+        "role_ids": roles,
+    }
+
+
+async def _transfer_state(engine):
+    async with engine.connect() as conn:
+        targets = (await conn.execute(text("""
+            SELECT volunteer_id, role_id, contract_signed FROM role_assignments
+            WHERE semester = 20271 ORDER BY volunteer_id, role_id
+        """))).all()
+        events = (await conn.execute(text("""
+            SELECT actor_user_account_id, subject_type, subject_id, payload FROM domain_events
+            WHERE event_type = 'group_semester_transferred'
+        """))).all()
+        return targets, events
+
+
+@pytest.mark.parametrize("existing", [11, 12])
+async def test_conflict_preserves_signed_target_and_refuses_whole_batch(client, e2e_engine, existing):
+    http, _ = client
+    async with e2e_engine.begin() as conn:
+        await conn.execute(text("""
+            INSERT INTO role_assignments (group_id, volunteer_id, role_id, semester, contract_signed)
+            VALUES (1, 20, 12, 20262, true), (1, 10, 12, 20262, true),
+                   (1, 10, :existing, 20271, true)
+        """), {"existing": existing})
+        await conn.execute(text("""
+            INSERT INTO assignment_roles (id, group_id, name, penguin_points)
+            VALUES (14, 1, 'Second', 1)
+        """))
+    assert (await http.post(CHANGE, data={"action": "archive"})).status_code == 303
+    # Example sorts before Test. Test carries both the archived role and Barista.
+    preview, data = await _transfer_form(http, [12, 14, 12])
+    result = await http.post(TRANSFER, data=data)
+    assert result.status_code == 409
+    assert "målsemesteret" in result.json()["detail"]
+    assert "målsemesteret" in preview and '<option value="14" disabled' in preview
+    assert await _transfer_state(e2e_engine) == ([(10, existing, True)], [])
+    if existing == 11:
+        assert "Konflikt i målsemesteret" in preview
+    else:
+        assert "Bare eksisterende aktive verv" in preview
+        # The matching signed assignment stays untouched. Only Example is inserted.
+        data["role_ids"] = [12, 12, 12]
+        assert (await http.post(TRANSFER, data=data)).status_code == 303
+        targets, events = await _transfer_state(e2e_engine)
+        assert targets == [(10, 12, True), (20, 12, False)]
+        assert len(events) == 1 and events[0].payload["inserted_count"] == 1
+
+
+@pytest.mark.parametrize("second", [12, 14])
+async def test_transfer_race_and_event(client, e2e_engine, second):
+    http, user = client
+    async with e2e_engine.begin() as conn:
+        await conn.execute(text("""
+            INSERT INTO assignment_roles (id, group_id, name, penguin_points)
+            VALUES (14, 1, 'Second', 1)
+        """))
+    assert (await http.post(CHANGE, data={"action": "archive"})).status_code == 303
+    _, data = await _transfer_form(http, [12])
+    for semester in (20261, 20262, 20263):
+        assert (await http.post(TRANSFER, data={**data, "target_semester": semester})).status_code == 409
+    responses = await asyncio.gather(
+        http.post(TRANSFER, data=data), http.post(TRANSFER, data={**data, "role_ids": [second]})
+    )
+    assert sorted(r.status_code for r in responses) == [303, 303 if second == 12 else 409]
+    winner = 12 if responses[0].status_code == 303 else second
+    assert (await http.post(TRANSFER, data={**data, "role_ids": [winner]})).status_code == 303
+    targets, events = await _transfer_state(e2e_engine)
+    assert targets == [(10, winner, False)]
+    assert events == [(user.user_account_id, "group", 1, {
+        "previous_state": "unassigned",
+        "source_semester": 20262, "target_semester": 20271, "inserted_count": 1,
+    })]
+
+
+async def test_transfer_rolls_back_when_event_fails(client, e2e_engine, monkeypatch):
+    http, _ = client
+    _, data = await _transfer_form(http, [11])
+    execute = AsyncSession.execute
+
+    async def refuse_event(session, statement, *args, **kwargs):
+        if getattr(getattr(statement, "table", None), "name", None) == "domain_events":
+            assert await session.scalar(text("SELECT count(*) FROM role_assignments WHERE semester = 20271")) == 1
+            raise RuntimeError("transfer event refused")
+        return await execute(session, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", refuse_event)
+    with pytest.raises(RuntimeError, match="transfer event refused"):
+        await http.post(TRANSFER, data=data)
+    assert await _transfer_state(e2e_engine) == ([], [])
