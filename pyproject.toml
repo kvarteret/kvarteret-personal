@@ -59,3 +59,7 @@ packages = ["app"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.ruff.lint]
+# Keep the pre-0.17 defaults stable across Ruff upgrades.
+select = ["E4", "E7", "E9", "F"]
