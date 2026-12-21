@@ -14,12 +14,17 @@ from app.db.repository import SqlAlchemyRepository
 from app.domain.courses.tables import course_completions, courses
 from app.domain.groups.tables import groups
 from app.domain.role_assignments.tables import assignment_roles, role_assignments
-from app.domain.volunteer_applications.tables import volunteer_application_invites
+from app.domain.volunteer_applications.tables import (
+    volunteer_application_invites,
+    volunteer_application_submissions,
+)
 from app.domain.volunteers.tables import (
     volunteer_cards,
     volunteer_next_of_kin,
+    volunteer_photos,
     volunteer_records,
 )
+from app.shared.profile_completeness import missing_required_profile_fields
 
 MAX_ROWS = 25
 
@@ -179,19 +184,77 @@ class AgentChatRepository(AgentSelectMixin):
                 volunteer_next_of_kin.c.volunteer_id == volunteer_id
             )
         )
-        applications = await self.fetch_all_mappings(
+        photo_row = await self.fetch_first_mapping(
+            select(volunteer_photos.c.sha1, volunteer_photos.c.filetype)
+            .where(volunteer_photos.c.volunteer_id == volunteer_id)
+            .limit(1)
+        )
+        has_photo = bool(photo_row and photo_row["sha1"] and photo_row["filetype"])
+        volunteer_missing_fields = missing_required_profile_fields(
+            last_name=profile["last_name"],
+            phone=profile["phone"],
+            birth_date=profile["birth_date"],
+            address=profile["address"],
+            postal_code=profile["postal_code"],
+            has_photo=has_photo,
+        )
+        application_rows = await self.fetch_all_mappings(
             select(
                 volunteer_application_invites.c.id,
                 volunteer_application_invites.c.status,
                 volunteer_application_invites.c.trial_started_at,
                 volunteer_application_invites.c.trial_ends_at,
+                volunteer_application_invites.c.full_profile_submitted_at,
                 volunteer_application_invites.c.promoted_at,
-            ).where(volunteer_application_invites.c.promoted_volunteer_id == volunteer_id)
+                volunteer_application_submissions.c.last_name.label("sub_last_name"),
+                volunteer_application_submissions.c.phone.label("sub_phone"),
+                volunteer_application_submissions.c.birth_date.label("sub_birth_date"),
+                volunteer_application_submissions.c.street_address.label("sub_address"),
+                volunteer_application_submissions.c.postal_code.label("sub_postal_code"),
+                volunteer_application_submissions.c.photo_sha1.label("sub_photo_sha1"),
+                volunteer_application_submissions.c.photo_filetype.label("sub_photo_filetype"),
+            )
+            .select_from(
+                volunteer_application_invites.outerjoin(
+                    volunteer_application_submissions,
+                    volunteer_application_submissions.c.invite_id
+                    == volunteer_application_invites.c.id,
+                )
+            )
+            .where(volunteer_application_invites.c.promoted_volunteer_id == volunteer_id)
         )
-        for application in applications:
-            application["url"] = f"/volunteer-applications/{application['id']}"
+        applications = []
+        for row in application_rows:
+            sub_missing = missing_required_profile_fields(
+                last_name=row["sub_last_name"],
+                phone=row["sub_phone"],
+                birth_date=row["sub_birth_date"],
+                address=row["sub_address"],
+                postal_code=row["sub_postal_code"],
+                has_photo=bool(row["sub_photo_sha1"] and row["sub_photo_filetype"]),
+            )
+            profile_complete = (not volunteer_missing_fields) or (
+                row["full_profile_submitted_at"] is not None and not sub_missing
+            )
+            applications.append(
+                {
+                    "id": row["id"],
+                    "status": row["status"],
+                    "trial_started_at": row["trial_started_at"],
+                    "trial_ends_at": row["trial_ends_at"],
+                    "full_profile_submitted_at": row["full_profile_submitted_at"],
+                    "promoted_at": row["promoted_at"],
+                    "profile_complete": profile_complete,
+                    "missing_profile_fields": []
+                    if profile_complete
+                    else list(volunteer_missing_fields),
+                    "url": f"/volunteer-applications/{row['id']}",
+                }
+            )
         return {
             **profile,
+            "has_photo": has_photo,
+            "missing_profile_fields": list(volunteer_missing_fields),
             "url": f"/volunteers/{volunteer_id}",
             "applications": applications,
             "assignments": assignments,

@@ -48,6 +48,7 @@ from app.domain.volunteer_applications.models import (
     VolunteerProspectIdempotencyConflictError,
 )
 from app.shared.phone_numbers import normalize_phone_number
+from app.shared.profile_completeness import missing_required_profile_fields
 from app.media_tokens import MediaTokenService
 from app.observability import current_trace_id
 
@@ -1064,6 +1065,14 @@ class VolunteerApplicationsRepository(SqlAlchemyRepository):
                 volunteer_application_submissions.c.photo_filetype,
                 volunteer_application_submissions.c.studiested,
                 volunteer_application_submissions.c.bakgrunn,
+                volunteer_records.c.id.label("linked_volunteer_id"),
+                volunteer_records.c.last_name.label("linked_last_name"),
+                volunteer_records.c.phone.label("linked_phone"),
+                volunteer_records.c.birth_date.label("linked_birth_date"),
+                volunteer_records.c.street_address.label("linked_street_address"),
+                volunteer_records.c.postal_code.label("linked_postal_code"),
+                volunteer_photos.c.sha1.label("linked_photo_sha1"),
+                volunteer_photos.c.filetype.label("linked_photo_filetype"),
                 accepted_group.c.name.label("initial_group_name"),
                 accepted_role.c.name.label("initial_role_name"),
                 func.coalesce(
@@ -1080,6 +1089,15 @@ class VolunteerApplicationsRepository(SqlAlchemyRepository):
                     volunteer_application_submissions,
                     volunteer_application_submissions.c.invite_id
                     == volunteer_application_invites.c.id,
+                )
+                .outerjoin(
+                    volunteer_records,
+                    volunteer_records.c.id
+                    == volunteer_application_invites.c.promoted_volunteer_id,
+                )
+                .outerjoin(
+                    volunteer_photos,
+                    volunteer_photos.c.volunteer_id == volunteer_records.c.id,
                 )
                 .outerjoin(
                     accepted_group,
@@ -1112,6 +1130,20 @@ class VolunteerApplicationsRepository(SqlAlchemyRepository):
         invited_by = await self.get_friend_inviter(row["id"])
         friend_invitees = await self.list_friend_invitees(row["id"])
         status_history = await self.list_status_history(row["id"])
+        linked_profile_missing_fields: tuple[str, ...] | None = None
+        linked_profile_complete = False
+        if row["linked_volunteer_id"] is not None:
+            linked_profile_missing_fields = missing_required_profile_fields(
+                last_name=row["linked_last_name"],
+                phone=row["linked_phone"],
+                birth_date=row["linked_birth_date"],
+                address=row["linked_street_address"],
+                postal_code=row["linked_postal_code"],
+                has_photo=bool(
+                    row["linked_photo_sha1"] and row["linked_photo_filetype"]
+                ),
+            )
+            linked_profile_complete = not linked_profile_missing_fields
         return VolunteerApplicationDetail(
             registration_id=row["id"],
             token=row["token"],
@@ -1157,6 +1189,8 @@ class VolunteerApplicationsRepository(SqlAlchemyRepository):
             promoted_at=row["promoted_at"],
             trial_assignment_id=row["trial_assignment_id"],
             owns_volunteer_profile=row["owns_volunteer_profile"],
+            linked_profile_complete=linked_profile_complete,
+            linked_profile_missing_fields=linked_profile_missing_fields,
             invited_by=invited_by,
             friend_invitees=friend_invitees,
             status_history=status_history,

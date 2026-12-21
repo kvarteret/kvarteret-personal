@@ -11,6 +11,10 @@ from uuid import UUID
 from app.domain.volunteer_applications.state_machine import (
     ApplicationState,
 )
+from app.shared.profile_completeness import (
+    missing_profile_field_labels,
+    missing_required_profile_fields,
+)
 
 
 def build_full_name(first_name: str | None, last_name: str) -> str:
@@ -240,25 +244,40 @@ class VolunteerApplicationDetail:
     status_history: list["VolunteerApplicationStatusEvent"] | None = None
     origin_trace_id: str | None = None
     owns_volunteer_profile: bool = False
+    linked_profile_complete: bool = False
+    linked_profile_missing_fields: tuple[str, ...] | None = None
     registration_ids: tuple[int, ...] = ()
 
     @property
-    def profile_complete(self) -> bool:
-        """Whether the applicant submitted every field required for promotion."""
-        return (
-            self.submitted
-            and bool(self.last_name and self.last_name.strip())
-            and bool(self.phone and self.phone.strip())
-            and self.birth_date is not None
-            and bool(self.address and self.address.strip())
-            and bool(
-                self.postal_code
-                and len(self.postal_code) == 4
-                and self.postal_code.isdigit()
-            )
-            and self.photo_sha1 is not None
-            and self.photo_filetype is not None
+    def missing_profile_fields(self) -> tuple[str, ...]:
+        """Canonical keys for required profile fields still missing before promotion."""
+        if self.linked_profile_complete:
+            return ()
+        app_missing = missing_required_profile_fields(
+            last_name=self.last_name,
+            phone=self.phone,
+            birth_date=self.birth_date,
+            address=self.address,
+            postal_code=self.postal_code,
+            has_photo=self.photo_sha1 is not None and self.photo_filetype is not None,
         )
+        if self.submitted and not app_missing:
+            return ()
+        if self.linked_profile_missing_fields is not None:
+            return self.linked_profile_missing_fields
+        if app_missing:
+            return app_missing
+        return ("submission",)
+
+    @property
+    def missing_profile_field_labels(self) -> tuple[str, ...]:
+        """Norwegian labels for fields still missing before promotion."""
+        return missing_profile_field_labels(self.missing_profile_fields, locale="nb")
+
+    @property
+    def profile_complete(self) -> bool:
+        """Whether the application or its linked volunteer profile has every required field."""
+        return not self.missing_profile_fields
 
     @property
     def status_label(self) -> str:
