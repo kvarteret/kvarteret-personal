@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from app.dependencies import get_settings
+from app.domain.groups.directory import member_directory
+
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Path, Request, status
@@ -31,7 +34,7 @@ from app.domain.role_assignments.models import (
 )
 from app.domain.role_assignments.service import RoleAssignmentsService
 from app.web.route_helpers import blocked_http_exception, log_and_redirect
-from app.web.routes.groups.pages import GROUP_HISTORY_EXPANDED_SEMESTERS
+from app.web.routes.groups.pages import GROUP_HISTORY_EXPANDED_SEMESTERS, assignment_form_context
 from app.web.templates import templates
 
 _GROUP_NOT_FOUND = "Group not found."
@@ -382,11 +385,13 @@ async def group_history_delete(
             {
                 "current_user": current_user,
                 "group": group,
+                "directory": member_directory(group, get_settings(request).group_board),
                 "group_id": group_id,
                 "history": history,
                 "stats": stats,
                 "retention": retention,
                 "can_manage_group": True,
+                **assignment_form_context(),
                 "swap_oob": True,
             },
         )

@@ -772,6 +772,11 @@ def test_group_history_delete_returns_oob_panels_for_htmx() -> None:
     assert 'id="group-history-panel"' in response.text
     assert 'id="group-stats-panel"' in response.text
     assert 'hx-swap-oob="outerHTML"' in response.text
+    from app.shared.semester import get_current_semester_code
+
+    year, term = divmod(get_current_semester_code(), 10)
+    assert f'value="{year}"' in response.text
+    assert f'<option value="{term}" selected' in response.text
     assert groups_service.deleted_history == (7, 9)
 
 
@@ -834,15 +839,17 @@ class DirectoryExample(FakeGroupsService):
         from app.domain.groups.queries import SubgroupMembers
 
         group = await super().get_group_detail(group_id)
-        member = replace(group.recent_members[0], history_id=51, role_name="Tekniker")
+        group.recent_members[0].role_id = 3
+        member = replace(group.recent_members[0], role_id=4, history_id=51, role_name="Tekniker")
         if group_id == 10:
             return replace(group, group_id=10, parent_group_id=7, name="Lys", recent_members=[member])
         group.subgroups = [SubgroupMembers(10, "Lys", [member])]
         return group
 
 
-def directory_client():
+def directory_client(config=None):
     app = create_app()
+    app.state.container.settings.group_board = config
     override_authenticated_user(app, make_authenticated_user())
     app.dependency_overrides[get_groups_service] = DirectoryExample
     return TestClient(app)
@@ -857,3 +864,82 @@ def test_directory_links_to_members_without_granting_parent_delete():
     assert "Tekniker" in page and 'href="/groups/10"' in page
     assert "/history/51" not in page
     assert "/groups/7/history/9" in page
+
+
+def example_board():
+    from app.config import BoardConfig
+    from app.shared.semester import get_current_semester_code
+
+    return BoardConfig(
+        group_id=7, semester=get_current_semester_code(), name="Teknisk styre",
+        groups=[10],
+        roles=[
+            dict(group_id=7, role_id=3, board_order=2, expected=2),
+            dict(group_id=10, role_id=4, board_order=1, priority=1,
+                 responsibilities=["Leder", "Opplæring"]),
+        ],
+    )
+
+
+def test_board_shows_one_person_with_two_roles_and_does_not_add_members():
+    client = directory_client(example_board())
+    page = client.get("/groups/7").text
+    assert "Teknisk styre" in page
+    assert "1 ledig" in page
+    assert "Medlem av Teknisk styre" in client.get("/groups/10").text
+    assert 'data-board-person="12"' in page
+    assert page.count('data-board-person="12"') == 1
+    assert "/history/51" not in page
+
+
+@pytest.mark.asyncio
+async def test_directory_role_types_and_search_do_not_create_extra_assignments():
+    from dataclasses import replace
+    from app.domain.groups.directory import member_directory
+
+    config = example_board()
+    config.roles[1].board_order = None
+    group = await DirectoryExample().get_group_detail(7)
+    first = group.subgroups[0].members[0]
+    group.subgroups[0].members.extend([
+        replace(first, history_id=52, role_id=5, volunteer_id=14, volunteer_name="Ada"),
+        replace(first, history_id=53, role_id=6, role_name="Lyd"),
+    ])
+    page = member_directory(group, config)
+    assert group.current_member_count == 2
+    assert len(page.board.ordered) == 1
+    member, other = page.sections[0].ordered
+    assert member.volunteer_id == 12 and other.volunteer_id == 14
+    assert member.responsibilities == {"Leder", "Opplæring"}
+    assert not member.representative
+    assert len(member.assignments) == 2
+    config.semester -= 10
+    assert member_directory(group, config) is None
+
+
+def test_no_directory_outside_configured_tree():
+    config = example_board()
+    config.group_id = 100
+    assert "Teknisk styre" not in directory_client(config).get("/groups/7").text
+
+
+def test_local_directory_combines_titles_and_honours_priority(monkeypatch):
+    from dataclasses import replace
+
+    original = DirectoryExample.get_group_detail
+
+    async def with_roles(self, group_id):
+        group = await original(self, group_id)
+        first = group.recent_members[0]
+        group.recent_members.extend([
+            replace(first, role_id=6, history_id=52, role_name="Lyd"),
+            replace(first, role_id=7, history_id=53, volunteer_id=14, volunteer_name="Ada"),
+        ])
+        return group
+
+    monkeypatch.setattr(DirectoryExample, "get_group_detail", with_roles)
+    page = directory_client(example_board()).get("/groups/10").text
+    assert page.count('data-directory-person="12"') == 1
+    first = page.split('data-directory-person="12"')[1].split('data-directory-person="14"')
+    assert len(first) == 2
+    assert "Tekniker" in first[0] and "Lyd" in first[0]

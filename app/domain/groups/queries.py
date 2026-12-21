@@ -165,6 +165,7 @@ class GroupsQueries(SubgroupQueries):
                 volunteer_records.c.last_name,
                 volunteer_photos.c.sha1,
                 volunteer_photos.c.filetype,
+                assignment_roles.c.id.label("member_role_id"),
                 assignment_roles.c.name.label("role_name"),
             )
             .select_from(
@@ -195,7 +196,7 @@ class GroupsQueries(SubgroupQueries):
             literal(None, type_=BigInteger()).label("group_parent_id"),
             literal(None, type_=Integer()).label("group_discount_step"),
             literal(None, type_=groups.c.created_at.type).label("group_created_at"),
-            literal(None, type_=BigInteger()).label("position_id"),
+            recent_members.c.member_role_id.label("position_id"),
             literal(None, type_=Text()).label("position_name"),
             literal(None, type_=Integer()).label("position_points"),
             literal(None, type_=Integer()).label("position_assignment_count"),
@@ -707,6 +708,7 @@ def _build_group_detail_lists(
                         row.get("volunteer_photo_sha1"),
                         row.get("volunteer_photo_filetype"),
                     ),
+                    role_id=row.get("position_id"),
                     role_name=row.get("member_role_name"),
                     semester_code=row["member_semester"],
                     semester_label=format_semester_code(row["member_semester"])

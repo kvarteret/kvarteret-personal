@@ -3,7 +3,7 @@
 <section class="app-panel" id="group-recent-history-panel" {% if swap_oob %}hx-swap-oob="outerHTML"{% endif %}>
   <div class="mb-5 flex items-center justify-between gap-3">
     <h2 class="text-2xl font-medium tracking-tight text-stone-900">Aktive dette semesteret</h2>
-    <span class="app-badge">{% if group.subgroups %}{{ group.current_member_count }} {{ "medlem" if group.current_member_count == 1 else "medlemmer" }}{% else %}{{ group.recent_members|length }} rader{% endif %}</span>
+    <span class="app-badge">{% if directory or group.subgroups %}{{ group.current_member_count }} {{ "medlem" if group.current_member_count == 1 else "medlemmer" }}{% else %}{{ group.recent_members|length }} rader{% endif %}</span>
   </div>
 
   {% if can_manage_group %}
@@ -56,6 +56,21 @@
   {% endif %}
 
   <div class="grid gap-0">
+    {% macro delete_action(member, editable) %}
+        {% if editable %}
+          <div class="flex md:justify-end">
+            <form
+              action="/groups/{{ group.group_id }}/history/{{ member.history_id }}?_method=DELETE"
+              hx-delete="/groups/{{ group.group_id }}/history/{{ member.history_id }}"
+              hx-swap="none"
+              method="post"
+              hx-confirm="Slette denne historikkraden?"
+            >
+              <button class="inline-flex min-h-9 items-center justify-center bg-white px-3 text-sm font-semibold text-stone-900 shadow-sm hover:bg-stone-100" type="submit">Slett</button>
+            </form>
+          </div>
+        {% endif %}
+    {% endmacro %}
     {% macro roster(members, editable) %}
     {% for member in members %}
       <div class="grid gap-3 border-b border-stone-300 py-4 md:grid-cols-[minmax(0,1.8fr)_minmax(8rem,0.8fr)_minmax(9rem,0.9fr)_auto] md:items-center">
@@ -74,29 +89,44 @@
         </div>
         <div class="text-sm text-stone-700">{{ member.semester_label }}</div>
         <div class="text-sm text-stone-700">{% if member.contract_signed %}{{ contract_signed_label(member.semester_code, locale=page_lang if page_lang is defined else 'nb') }}{% else %}Ikke signert{% endif %}</div>
-        {% if editable %}
-          <div class="flex md:justify-end">
-            <form
-              action="/groups/{{ group.group_id }}/history/{{ member.history_id }}?_method=DELETE"
-              hx-delete="/groups/{{ group.group_id }}/history/{{ member.history_id }}"
-              hx-swap="none"
-              method="post"
-              hx-confirm="Slette denne historikkraden?"
-            >
-              <button class="inline-flex min-h-9 items-center justify-center bg-white px-3 text-sm font-semibold text-stone-900 shadow-sm hover:bg-stone-100" type="submit">Slett</button>
-            </form>
-          </div>
-        {% endif %}
+        {{ delete_action(member, editable) }}
       </div>
     {% else %}
       <p class="text-sm text-stone-600">Ingen aktive medlemmer dette semesteret.</p>
     {% endfor %}
     {% endmacro %}
+    {% if directory %}
+    {% include "components/groups/board.html" %}
+    {% for section in directory.local_sections %}
+      {% if section.group_id == group.group_id %}
+        <h3 class="font-semibold">{{ section.name }}</h3>
+      {% else %}
+        <h3 class="mt-5 font-semibold"><a href="/groups/{{ section.group_id }}">{{ section.name }} →</a></h3>
+      {% endif %}
+      {% for person in section.ordered %}
+        <div data-directory-person="{{ person.volunteer_id }}" class="border-b border-stone-300 py-3">
+          <a href="/volunteers/{{ person.volunteer_id }}">{{ person.name }}</a>
+          {% if person.representative %}<span>Medlem av {{ directory.board_name }}</span>{% endif %}
+          {% for member in person.assignments %}
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <span>{{ member.role_name or "Ingen rolle" }} · {{ member.semester_label }} ·
+                {{ contract_signed_label(member.semester_code, locale=page_lang|default('nb')) if member.contract_signed else "Ikke signert" }}
+              </span>
+              {{ delete_action(member, can_manage_group and section.group_id == group.group_id) }}
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p>Ingen aktive medlemmer dette semesteret.</p>
+      {% endfor %}
+    {% endfor %}
+    {% else %}
     {% if group.subgroups %}<h3 class="font-semibold">{{ group.name }}</h3>{% endif %}
     {{ roster(group.recent_members, can_manage_group) }}
     {% for child in group.subgroups %}
       <h3 class="mt-5 font-semibold"><a href="/groups/{{ child.group_id }}">{{ child.name }} →</a></h3>
       {{ roster(child.members, false) }}
     {% endfor %}
+    {% endif %}
   </div>
 </section>

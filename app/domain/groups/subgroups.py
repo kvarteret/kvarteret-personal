@@ -1,5 +1,3 @@
-from collections import defaultdict
-
 from sqlalchemy import select
 from app.db.repository import SqlAlchemyRepository
 from app.domain.groups.models import GroupMemberItem, SubgroupMembers
@@ -29,12 +27,24 @@ class SubgroupQueries(SqlAlchemyRepository):
             )
         )
         subgroup_rows = await self.fetch_all_mappings(
-            select(tree.c.id, tree.c.name)
+            select(
+                tree.c.id, tree.c.name,
+                assignment_roles.c.id.label("role_id"),
+                assignment_roles.c.name.label("role_name"),
+            )
+            .select_from(tree.outerjoin(assignment_roles, assignment_roles.c.group_id == tree.c.id))
             .where(tree.c.id != group_id)
             .order_by(tree.c.name.asc())
         )
         if not subgroup_rows:
             return []
+        subgroups: dict[int, SubgroupMembers] = {}
+        for row in subgroup_rows:
+            gid = row["id"]
+            if gid not in subgroups:
+                subgroups[gid] = SubgroupMembers(gid, row["name"], [])
+            if row.get("role_id") is not None:
+                subgroups[gid].role_names[row["role_id"]] = row["role_name"]
         rows = await self.fetch_all_mappings(
             select(
                 role_assignments.c.id,
@@ -46,6 +56,7 @@ class SubgroupQueries(SqlAlchemyRepository):
                 volunteer_records.c.last_name,
                 volunteer_photos.c.sha1,
                 volunteer_photos.c.filetype,
+                assignment_roles.c.id.label("member_role_id"),
                 assignment_roles.c.name.label("role_name"),
             )
             .select_from(
@@ -63,7 +74,7 @@ class SubgroupQueries(SqlAlchemyRepository):
                 )
             )
             .where(
-                role_assignments.c.group_id.in_([row["id"] for row in subgroup_rows]),
+                role_assignments.c.group_id.in_(list(subgroups)),
                 role_assignments.c.semester == semester,
             )
             .order_by(
@@ -72,9 +83,8 @@ class SubgroupQueries(SqlAlchemyRepository):
                 role_assignments.c.id.asc(),
             )
         )
-        members: dict[int, list[GroupMemberItem]] = defaultdict(list)
         for row in rows:
-            members[row["group_id"]].append(
+            subgroups[row["group_id"]].members.append(
                 GroupMemberItem(
                     history_id=row["id"],
                     volunteer_id=row["volunteer_id"],
@@ -84,6 +94,7 @@ class SubgroupQueries(SqlAlchemyRepository):
                     photo_url=_build_group_member_photo_url(
                         row.get("sha1"), row.get("filetype")
                     ),
+                    role_id=row.get("member_role_id"),
                     role_name=row.get("role_name"),
                     semester_code=row["semester"],
                     semester_label=format_semester_code(row["semester"])
@@ -91,12 +102,7 @@ class SubgroupQueries(SqlAlchemyRepository):
                     contract_signed=row["contract_signed"],
                 )
             )
-        return [
-            SubgroupMembers(
-                group_id=row["id"], name=row["name"], members=members[row["id"]]
-            )
-            for row in subgroup_rows
-        ]
+        return list(subgroups.values())
 
 
 def _build_group_member_photo_url(sha1: str | None, filetype: str | None) -> str | None:

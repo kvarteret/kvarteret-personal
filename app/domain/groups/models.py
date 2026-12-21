@@ -35,6 +35,7 @@ class GroupMemberItem:
     semester_code: int
     semester_label: str
     contract_signed: bool
+    role_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -92,6 +93,7 @@ class SubgroupMembers:
     group_id: int
     name: str
     members: list[GroupMemberItem]
+    role_names: dict[int, str | None] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

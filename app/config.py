@@ -2,7 +2,7 @@ import os
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, PositiveInt, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,7 +17,37 @@ PRODUCTION_DEFAULTS = {
 }
 
 
+class DirectoryRole(BaseModel, extra="forbid"):
+    group_id: PositiveInt
+    role_id: PositiveInt
+    responsibilities: list[str] = Field(default_factory=list)
+    priority: PositiveInt | None = None
+    board_order: PositiveInt | None = None
+    expected: PositiveInt | None = None
+    alternate: bool = False
+
+
+class BoardConfig(BaseModel, extra="forbid"):
+    group_id: PositiveInt
+    semester: PositiveInt
+    name: str = Field(min_length=1)
+    groups: list[PositiveInt]
+    roles: list[DirectoryRole]
+
+    @model_validator(mode="after")
+    def validate_roles(self):
+        if self.group_id in self.groups or len(set(self.groups)) != len(self.groups):
+            raise ValueError("Each subgroup must be distinct from the board and its siblings")
+        seen = set()
+        for role in self.roles:
+            if role.group_id not in [self.group_id, *self.groups] or role.role_id in seen:
+                raise ValueError("Role outside the configured groups or duplicate role")
+            seen.add(role.role_id)
+        return self
+
+
 class Settings(BaseSettings):
+    group_board: BoardConfig | None = None
     model_config = SettingsConfigDict(
         # The infra profile resolver sets this guard for every managed
         # process.  That keeps a stale checkout-local .env from filling in
