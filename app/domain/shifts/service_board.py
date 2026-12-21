@@ -5,13 +5,14 @@ suggestions.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta
 
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
     NoLongerAllowedWarning,
     NotPermittedError,
+    PlaceKindNotAllowedError,
     Severity,
     ShiftWarning,
     severity,
@@ -52,6 +53,19 @@ from app.domain.shifts.suggest import (
 )
 from app.domain.shifts.tables import WeekState, WishAnswer
 from app.domain.shifts.service_base import ShiftsServiceBase, _count_wishes, _minutes, _answer_status, _semester_start
+
+
+def check_staffing(limited: bool, kinds: Iterable[str]) -> None:
+    """The pilot limit belongs to the group, even when another group uses the same Venue."""
+    if not limited:
+        return
+    counts = Counter(kinds)
+    if (
+        counts[PlaceKind.SKIFTLEDER] != 1
+        or not 1 <= counts[PlaceKind.SKJENKER] <= 3
+        or len(counts) != 2
+    ):
+        raise PlaceKindNotAllowedError()
 
 
 class BoardMixin(ShiftsServiceBase):
