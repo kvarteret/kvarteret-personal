@@ -3,7 +3,7 @@ from __future__ import annotations
 from app.dependencies import get_settings
 from app.domain.groups.directory import member_directory
 
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Path, Request, status
 from fastapi.responses import RedirectResponse
@@ -374,9 +374,39 @@ async def group_history_delete(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail=_GROUP_NOT_FOUND
             )
+        directory = member_directory(group, get_settings(request).group_board)
+        view = None
+        if directory:
+            query = urlsplit(request.headers.get("HX-Current-URL", "")).query
+            view = parse_qs(query).get("view", [None])[0]
+        if view == "settings":
+            return templates.TemplateResponse(
+                request,
+                "components/groups/group_recent_history_panel.html",
+                {
+                    "current_user": current_user,
+                    "group": group,
+                    "directory": directory,
+                    "can_manage_group": True,
+                    "swap_oob": True,
+                    **assignment_form_context(),
+                },
+            )
         history = await groups_service.get_group_history_by_semester(
             group_id, expanded_semesters=GROUP_HISTORY_EXPANDED_SEMESTERS
         )
+        if view == "history":
+            return templates.TemplateResponse(
+                request,
+                "components/groups/group_history.html",
+                {
+                    "current_user": current_user,
+                    "group_id": group_id,
+                    "history": history,
+                    "can_manage_group": True,
+                    "swap_oob": True,
+                },
+            )
         stats = await groups_service.get_group_semester_stats(group_id)
         retention = await groups_service.get_group_retention_stats(group_id)
         return templates.TemplateResponse(
@@ -385,13 +415,13 @@ async def group_history_delete(
             {
                 "current_user": current_user,
                 "group": group,
-                "directory": member_directory(group, get_settings(request).group_board),
+                "directory": directory,
+                **assignment_form_context(),
                 "group_id": group_id,
                 "history": history,
                 "stats": stats,
                 "retention": retention,
                 "can_manage_group": True,
-                **assignment_form_context(),
                 "swap_oob": True,
             },
         )

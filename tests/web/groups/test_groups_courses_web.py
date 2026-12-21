@@ -923,6 +923,46 @@ def test_no_directory_outside_configured_tree():
     assert "Teknisk styre" not in directory_client(config).get("/groups/7").text
 
 
+def test_directory_pilot_keeps_registration_and_groups_titles_in_their_source():
+    client = directory_client(example_board())
+    page = client.get("/groups/7").text
+    assert 'id="member-query"' in page
+    assert 'data-directory-person="12"' in page
+    assert 'action="/groups/7/role-assignments"' in page
+    assert 'action="/groups/10/role-assignments"' not in page
+    assert "Opplæring" in page
+    assert 'id="member-query"' not in directory_client().get("/groups/7").text
+    child = client.get("/groups/10").text
+    assert 'id="member-query"' in child
+    assert 'aria-label="Gruppesti"' in child
+    assert 'href="/groups/7">Bar</a>' in child
+    assert 'aria-current="page">Medlemmer</a>' in child
+    assert "Lagre gruppe" in client.get("/groups/7?view=settings").text
+
+
+def test_directory_read_only_user_cannot_register():
+    client = directory_client(example_board())
+    override_authenticated_user(client.app, make_authenticated_user(UserRole.VIEWER))
+    page = client.get("/groups/7").text
+    assert 'id="member-query"' in page
+    assert 'action="/groups/7/role-assignments"' not in page
+    assert "/history/9" not in page
+
+
+def test_directory_writes_only_the_selected_group_assignment():
+    client = directory_client(example_board())
+    service = FakeVolunteersService()
+    client.app.dependency_overrides[get_role_assignments_service] = lambda: service
+    data = {"volunteer_ids": ["12"], "role_id": "4", "year": "2027", "term": "1"}
+    url = "/groups/10/role-assignments"
+    response = client.post(url, data=data, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/groups/10"
+    assert service.created_assignment == (12, 10, 4, 2027, 1, False)
+    override_authenticated_user(client.app, make_authenticated_user(UserRole.VIEWER))
+    assert client.post(url, data=data, follow_redirects=False).status_code == 403
+
+
 def test_local_directory_combines_titles_and_honours_priority(monkeypatch):
     from dataclasses import replace
 
@@ -943,3 +983,49 @@ def test_local_directory_combines_titles_and_honours_priority(monkeypatch):
     first = page.split('data-directory-person="12"')[1].split('data-directory-person="14"')
     assert len(first) == 2
     assert "Tekniker" in first[0] and "Lyd" in first[0]
+
+
+@pytest.mark.parametrize("view", ["settings", "history"])
+def test_directory_delete_only_refreshes_visible_panel(view):
+    from app.shared.semester import get_current_semester_code
+
+    client = directory_client(example_board())
+    response = client.delete(
+        "/groups/7/history/9",
+        headers={"HX-Request": "true", "HX-Current-URL": f"http://testserver/groups/7?view={view}"},
+    )
+    assert response.status_code == 200
+    html = response.text
+    assert html.count('hx-swap-oob="outerHTML"') == 1
+    if view == "history":
+        assert 'id="group-history-panel"' in html
+        return
+    assert 'id="group-recent-history-panel"' in html
+    year, term = divmod(get_current_semester_code(), 10)
+    assert f'value="{year}"' in html
+    assert f'<option value="{term}" selected' in html
+    service = FakeVolunteersService()
+    client.app.dependency_overrides[get_role_assignments_service] = lambda: service
+    data = {"volunteer_ids": ["12"], "role_id": "3", "year": str(year), "term": str(term)}
+    assert client.post("/groups/7/role-assignments", data=data, follow_redirects=False).status_code == 303
+    assert service.created_assignment == (12, 7, 3, year, term, False)
+
+
+def test_board_rows_keep_source_and_contract_together(monkeypatch):
+    original = DirectoryExample.get_group_detail
+
+    async def mixed_contracts(self, group_id):
+        group = await original(self, group_id)
+        group.recent_members[0].contract_signed = False
+        group.subgroups[0].members[0].contract_signed = True
+        return group
+
+    monkeypatch.setattr(DirectoryExample, "get_group_detail", mixed_contracts)
+    html = directory_client(example_board()).get("/groups/7").text
+    board = html.split('data-board-person="12"')[1].split("</section>")[0]
+    direct = board.split('data-source="7"')[1].split("</p>")[0]
+    represented = board.split('data-source="10"')[1].split("</p>")[0]
+    assert 'data-contract="unsigned"' in direct and "Opplæring" not in direct
+    assert 'data-contract="signed"' in represented and "Opplæring" in represented
+    assert 'href="/groups/10"' in represented
+    assert "2 besatte plasser" in board

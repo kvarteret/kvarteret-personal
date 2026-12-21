@@ -1,12 +1,72 @@
-{% if directory and directory.board %}
-  <h3 class="mt-5 text-xl font-semibold">{{ directory.board.name }}</h3>
-  <p>{{ directory.board.people|length }} personer · {{ directory.filled_positions }} besatte plasser</p>
-  {% for person in directory.board.ordered %}
-    <div data-board-person="{{ person.volunteer_id }}" class="border-b border-stone-300 py-3">
-      <a href="/volunteers/{{ person.volunteer_id }}">{{ person.name }}</a>
-      <p>{{ person.assignments|map(attribute="role_name")|join(" · ") }}</p>
-      <small>{{ person.sources|join(" · ") }}</small>
-    </div>
-  {% endfor %}
-  {% for role, missing in directory.vacancies %}<p>{{ role or "Verv" }} · {{ missing }} ledig{% if missing > 1 %}e{% endif %}</p>{% endfor %}
+{% macro directory_section(section, board=false) %}
+  <section class="app-panel" data-directory-section>
+    <h2 class="text-xl font-medium">
+      {% if board %}{{ section.name }}
+      {% elif section.group_id != group.group_id %}<a href="/groups/{{ section.group_id }}">{{ section.name }} →</a>
+      {% elif directory.board %}Øvrige i {{ section.name }}
+      {% else %}Medlemmer{% endif %}
+      <span class="app-badge" data-section-count>{{ section.people | length }}</span>
+    </h2>
+    {% for person in section.ordered %}
+      <div data-directory-person="{{ person.volunteer_id }}"
+           {% if board %}data-board-person="{{ person.volunteer_id }}"{% endif %}
+           data-search="Medlem {{ person.name }} {{ group.name }} {{ section.name }}"
+           class="grid gap-3 border-b border-stone-300 py-4 md:grid-cols-2">
+        <div>
+          <a class="font-medium" href="/volunteers/{{ person.volunteer_id }}">{{ person.name }}</a>
+          {% if not board and person.representative %}<p class="text-sm">Medlem av {{ directory.board_name }}</p>{% endif %}
+        </div>
+        <div>
+          {% for item in person.assignments %}
+            {% set source = directory.context[item.history_id] %}
+            <p data-source="{{ source.group_id }}"
+               data-search="{{ source.name }} {{ item.role_name or 'Ingen rolle' }} {{ source.responsibilities|join(' ') }} {% if source.board_member %}Styremedlem{% endif %}"
+               data-contract="{{ 'signed' if item.contract_signed else 'unsigned' }}">
+              {% if board %}<a href="/groups/{{ source.group_id }}">{{ source.name }}</a> · {% endif %}
+              {{ item.role_name or 'Ingen rolle' }} ·
+              <span class="text-sm">{{ contract_signed_label(item.semester_code, locale=page_lang|default('nb')) if item.contract_signed else 'Ikke signert' }}</span>
+            </p>
+          {% endfor %}
+        </div>
+      </div>
+    {% endfor %}
+    {% if board %}
+      <p data-board-summary>{{ directory.filled_positions }} besatte plasser</p>
+      {% for role, missing in directory.vacancies %}<p data-vacancy>{{ role or "Verv" }} · {{ missing }} ledig{% if missing > 1 %}e{% endif %}</p>{% endfor %}
+    {% endif %}
+  </section>
+{% endmacro %}
+{% if can_manage_group %}
+  <details class="app-panel" {% if assignment_error %}open{% endif %}>
+    <summary class="cursor-pointer font-semibold">Legg til frivillig</summary>
+    <p class="my-3">Vervet registreres i {{ group.name }}. Åpne en undergruppe for å registrere verv der.</p>
+    {% include "components/groups/registration.html" %}
+  </details>
 {% endif %}
+<member-directory data-root="{{ group.group_id }}" class="grid gap-4">
+  <div class="flex flex-wrap gap-3">
+    <label class="grid flex-1 gap-1">Søk etter navn, verv eller gruppe
+      <input class="app-input" type="search" id="member-query">
+    </label>
+    {% if group.subgroups %}
+      <label class="grid gap-1">Gruppe
+        <select class="app-input" id="member-group">
+          <option value="">Alle grupper</option>
+          <option value="{{ group.group_id }}">{{ group.name }}</option>
+          {% for child in group.subgroups %}<option value="{{ child.group_id }}">{{ child.name }}</option>{% endfor %}
+        </select>
+      </label>
+    {% endif %}
+    <label class="grid gap-1">Kontrakt
+      <select class="app-input" id="member-contract">
+        <option value="">Alle kontrakter</option>
+        <option value="signed">{{ contract_signed_label(get_current_semester_code(), locale=page_lang|default('nb')) }}</option>
+        <option value="unsigned">Ikke signert</option>
+      </select>
+    </label>
+  </div>
+  <p role="status"><span data-total>{{ group.current_member_count }}</span> av {{ group.current_member_count }} medlemmer</p>
+  {% if directory.board %}{{ directory_section(directory.board, true) }}{% endif %}
+  {% for section in directory.sections %}{{ directory_section(section) }}{% endfor %}
+</member-directory>
+<script src="{{ asset_url('js/member-directory.js') }}" defer></script>

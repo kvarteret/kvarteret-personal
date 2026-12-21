@@ -51,6 +51,14 @@ class Section:
         )
 
 
+@dataclass(frozen=True)
+class AssignmentContext:
+    group_id: int
+    name: str
+    responsibilities: list[str]
+    board_member: bool
+
+
 @dataclass
 class Directory:
     board: Section | None
@@ -59,6 +67,7 @@ class Directory:
     vacancies: list[tuple[str, int]]
     filled_positions: int
     local_sections: list[Section]
+    context: dict[int, AssignmentContext]
 
 
 def member_directory(
@@ -74,6 +83,7 @@ def member_directory(
     board = Section(group.group_id, config.name) if root else None
     rules = {(r.group_id, r.role_id): r for r in config.roles}
     holders: dict[int, set[int]] = {}
+    context = {}
     sections = []
     local_sections = []
     sources = [(group.group_id, group.name, group.recent_members)]
@@ -86,6 +96,9 @@ def member_directory(
             rule = rules.get((gid, member.role_id))
             tags = rule.responsibilities if rule else []
             seat = rule is not None and rule.board_order is not None
+            context[member.history_id] = AssignmentContext(
+                gid, name, tags, bool(seat and not rule.alternate)
+            )
             if local is not section:
                 local.person(member).add(member, rule.priority if rule else None, name, tags)
             if seat and board:
@@ -115,4 +128,4 @@ def member_directory(
                 if missing > 0:
                     vacancies.append((positions[key] or "", missing))
     filled = sum(len(ids) for ids in holders.values())
-    return Directory(board, config.name, sections, vacancies, filled, local_sections)
+    return Directory(board, config.name, sections, vacancies, filled, local_sections, context)
