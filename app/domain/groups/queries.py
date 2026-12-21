@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
-from datetime import datetime
 import logging
 from time import perf_counter
 from typing import Any
@@ -21,7 +19,21 @@ from sqlalchemy import (
     union_all,
 )
 
-from app.db.repository import SqlAlchemyRepository
+from app.domain.groups.subgroups import SubgroupQueries, _build_group_member_photo_url
+from app.domain.groups.models import (
+    GroupListItem,
+    GroupPositionItem,
+    GroupMemberItem,
+    SemesterGroup,
+    SemesterStats,
+    GroupMemberCount,
+    GroupBreakdownItem,
+    OrgSemesterDetailed,
+    SemesterRetentionStats,
+    SubgroupMembers as SubgroupMembers,
+    GroupDetail,
+    directory_tree as directory_tree,
+)
 from app.domain.groups.tables import groups
 from app.domain.role_assignments.tables import assignment_roles, role_assignments
 from app.domain.volunteers.tables import volunteer_photos, volunteer_records
@@ -29,7 +41,6 @@ from app.shared.semester import (
     format_semester_code,
     get_current_semester_code,
 )
-from app.media_tokens import build_photo_media_url
 from app.observability import log_operation_timing
 from app.shared.coercion import coerce_datetime
 from app.shared.text import build_full_name
@@ -37,109 +48,7 @@ from app.shared.text import build_full_name
 logger = logging.getLogger("app.performance")
 
 
-@dataclass(slots=True)
-class GroupListItem:
-    group_id: int
-    name: str
-    description: str | None
-    active: bool
-    active_until_semester: int
-    parent_group_id: int | None
-    discount_step: int | None
-
-
-@dataclass(slots=True)
-class GroupPositionItem:
-    role_id: int
-    role_name: str | None
-    pingvin_points: int
-    assignment_count: int
-    delete_blockers: list[str]
-
-
-@dataclass(slots=True)
-class GroupMemberItem:
-    history_id: int
-    volunteer_id: int
-    volunteer_name: str
-    photo_url: str | None
-    role_name: str | None
-    semester_code: int
-    semester_label: str
-    contract_signed: bool
-
-
-@dataclass(slots=True)
-class SemesterGroup:
-    semester_code: int
-    semester_label: str
-    # None when the semester's members load on demand (history overview).
-    members: list[GroupMemberItem] | None
-    member_count: int = 0
-
-
-@dataclass(slots=True)
-class SemesterStats:
-    semester_code: int
-    semester_label: str
-    member_count: int
-
-
-@dataclass(slots=True)
-class GroupMemberCount:
-    group_id: int
-    group_name: str
-    member_count: int
-
-
-@dataclass(slots=True)
-class GroupBreakdownItem:
-    group_name: str
-    member_count: int
-
-
-@dataclass(slots=True)
-class OrgSemesterDetailed:
-    semester_code: int
-    semester_label: str
-    unique_members: int
-    groups: list[GroupBreakdownItem]
-
-
-@dataclass(slots=True)
-class SemesterRetentionStats:
-    semester_code: int
-    semester_label: str
-    total_members: int
-    retained_from_prev: int
-    new_members: int
-    retained_to_next_same_group: int
-    retained_to_next_other_group: int
-    retained_to_next: int
-    churned: int
-
-
-@dataclass(slots=True)
-class GroupDetail:
-    group_id: int
-    name: str
-    description: str | None
-    active: bool
-    active_until_semester: int
-    active_until_label: str | None
-    parent_group_id: int | None
-    discount_step: int | None
-    created_at: datetime | None
-    recruitment_contact_email: str | None
-    positions: list[GroupPositionItem]
-    recent_members: list[GroupMemberItem]
-    delete_blockers: list[str]
-    recruitment_contact_volunteer_id: int | None = None
-    recruitment_contact_volunteer_name: str | None = None
-
-
-
-class GroupsQueries(SqlAlchemyRepository):
+class GroupsQueries(SubgroupQueries):
     async def list_groups(
         self, query: str | None = None, limit: int = 100
     ) -> list[GroupListItem]:
@@ -358,6 +267,7 @@ class GroupsQueries(SqlAlchemyRepository):
                 ),
             ),
             delete_blockers=delete_blockers,
+            subgroups=await self._get_subgroup_members(group_id, current_semester) if group_row["group_active"] else [],
         )
 
     async def get_group_history_by_semester(
@@ -805,12 +715,6 @@ def _build_group_detail_lists(
                 )
             )
     return positions, members
-
-
-def _build_group_member_photo_url(sha1: str | None, filetype: str | None) -> str | None:
-    if not sha1 or not filetype:
-        return None
-    return build_photo_media_url(f"{sha1}.{filetype}")
 
 
 def _semester_group(semester_code: int, members: list[GroupMemberItem]) -> SemesterGroup:

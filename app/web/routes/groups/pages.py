@@ -12,6 +12,7 @@ from app.dependencies import (
 )
 from app.errors import NotConfiguredError
 from app.observability import log_admin_activity
+from app.domain.groups.queries import directory_tree
 from app.domain.groups.service import GroupsService
 from app.shared.semester import get_current_semester_code
 from app.domain.role_assignments.semester_transfer import SemesterTransferService
@@ -43,6 +44,7 @@ async def groups_index(
             "section": "groups",
             "current_user": current_user,
             "groups": groups,
+            "active_tree": directory_tree(groups),
             "query": q or "",
         },
     )

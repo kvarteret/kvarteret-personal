@@ -820,3 +820,40 @@ def test_group_history_semester_members_load_on_demand() -> None:
     assert 'href="/volunteers/12"' in response.text
     assert 'hx-confirm="Slette denne historikkraden?"' in response.text
     assert "<section" not in response.text
+
+
+class DirectoryExample(FakeGroupsService):
+    async def list_groups(self, query=None, limit=100):
+        return [
+            *await super().list_groups(),
+            GroupListItem(10, "Lys", "Lysgruppe", True, 20262, 7, 2),
+        ]
+
+    async def get_group_detail(self, group_id):
+        from dataclasses import replace
+        from app.domain.groups.queries import SubgroupMembers
+
+        group = await super().get_group_detail(group_id)
+        member = replace(group.recent_members[0], history_id=51, role_name="Tekniker")
+        if group_id == 10:
+            return replace(group, group_id=10, parent_group_id=7, name="Lys", recent_members=[member])
+        group.subgroups = [SubgroupMembers(10, "Lys", [member])]
+        return group
+
+
+def directory_client():
+    app = create_app()
+    override_authenticated_user(app, make_authenticated_user())
+    app.dependency_overrides[get_groups_service] = DirectoryExample
+    return TestClient(app)
+
+
+def test_directory_links_to_members_without_granting_parent_delete():
+    client = directory_client()
+    index = client.get("/groups").text
+    assert "<details" in index and 'href="/groups/10"' in index
+    page = client.get("/groups/7").text
+    assert "1 medlem<" in page
+    assert "Tekniker" in page and 'href="/groups/10"' in page
+    assert "/history/51" not in page
+    assert "/groups/7/history/9" in page
