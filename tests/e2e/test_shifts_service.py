@@ -14,8 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import reset_request_session, set_request_session
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
+    AgeRequirementNotMetError,
+    ShiftCancelledError,
+    ShiftStartedError,
     ConfirmationRequiredError,
     GroupNotEnabledError,
+    NotFoundError,
     NotQualifiedWarning,
     PrerequisiteOverriddenWarning,
     InvalidInputError,
@@ -1461,3 +1465,304 @@ async def test_a_week_off_shows_in_a_week_without_shifts(session) -> None:
 
     assert pool[KARI].week_off is True
     assert pool[EVEN].week_off is False
+
+
+@pytest.mark.parametrize("change", ["age", "overlap", "cancelled", "local"])
+async def test_a_stale_visiting_ask_follows_ledige(session, change) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    shift = (await _places(service))["shift"]
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    ola = Actor(uuid4(), volunteer_id=OLA)
+    free = await service.list_free_places(OLA, WEEK, FRIDAY, ola)
+    assert {row.action for row in free} == {"request"}
+
+    if change == "age":
+        await session.execute(text("UPDATE public.shift_venues SET min_age = 30"))
+        error = AgeRequirementNotMetError
+    elif change == "overlap":
+        await service.save_group_settings(GroupSettings(GRONDAHLS, True, SKJENKE), ADMIN)
+        await service.save_template(
+            Template(None, GRONDAHLS, 1, "Kveld", 4, time(22), time(2), True,
+                     [PlaceKind.SKIFTLEDER, PlaceKind.SKJENKER]),
+            ADMIN,
+        )
+        await service.generate_shifts(GRONDAHLS, WEEK, FRIDAY, ADMIN)
+        other = (await service.get_week(GRONDAHLS, WEEK, ADMIN)).shifts[0]
+        await service.place_volunteer(other.places[1].place_id, OLA, ADMIN)
+        error = OverlappingShiftError
+    elif change == "cancelled":
+        await service.repository.cancel_shift(shift)
+        error = ShiftCancelledError
+    else:
+        await session.execute(text(
+            "UPDATE public.volunteer_qualifications SET group_id = 3 WHERE volunteer_id = 11"
+        ))
+        error = NotPermittedError
+
+    free = await service.list_free_places(OLA, WEEK, FRIDAY, ola)
+    if change in {"age", "overlap"}:
+        assert free and all(row.action is None for row in free)
+        assert all(any(isinstance(r, error) for r in row.refusals) for row in free)
+    else:
+        assert free == []
+    with pytest.raises(error) as refused:
+        await service.set_wishes(OLA, [(shift, WishAnswer.WANT)], ola)
+    if change == "overlap":
+        assert refused.value.unpublished
+        assert refused.value.shift_id == other.shift_id
+    assert await service.repository.wishes({OLA}, [shift]) == []
+
+
+@pytest.mark.parametrize("change", ["qualification", "verv", "cancelled", "planning", "trial"])
+async def test_withdraw_only_own_want_before_start_even_after_losing_access(session, change) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    shift = (await _places(service))["shift"]
+    kari = Actor(uuid4(), volunteer_id=KARI)
+    if change == "planning":
+        await service.set_wishes(KARI, [(shift, WishAnswer.WANT)], kari)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    withdraw = [(shift, WishAnswer.CANNOT)]
+    if change != "planning":
+        await service.set_wishes(KARI, withdraw, kari)
+        assert await service.repository.wishes({KARI}, [shift]) == []
+        await service.set_wishes(KARI, [(shift, WishAnswer.WANT)], kari)
+    if change == "qualification":
+        await session.execute(text("DELETE FROM public.volunteer_qualifications WHERE volunteer_id = 10"))
+    elif change == "verv":
+        await session.execute(text("DELETE FROM public.role_assignments WHERE volunteer_id = 10"))
+    elif change == "cancelled":
+        await service.repository.cancel_shift(shift)
+    elif change == "trial":
+        await session.execute(text("""
+            INSERT INTO public.volunteer_application_invites
+                (token, email, source, status, trial_shift_attended, trial_started_at, trial_ends_at,
+                 promoted_volunteer_id, trial_assignment_id, created_at)
+            SELECT 'trial-04', 'trial04@example.invalid', 'test', 'trial', false,
+                   '2027-01-03 12:00+01', '2027-01-10 12:00+01', 10, id, now()
+            FROM public.role_assignments WHERE volunteer_id = 10
+        """))
+
+    with pytest.raises(NotPermittedError):
+        await service.set_wishes(KARI, withdraw, Actor(uuid4(), volunteer_id=OLA))
+    if change == "verv":
+        with pytest.raises(NotFoundError):
+            await service.set_wishes(KARI, [*withdraw, (shift, WishAnswer.WANT)], kari)
+    started = ShiftsService(ShiftsRepository(), clock=lambda: at(15, 20))
+    with pytest.raises(ShiftStartedError):
+        await started.set_wishes(KARI, withdraw, kari)
+    await service.set_wishes(KARI, withdraw, kari)
+    rows = await service.repository.wishes({KARI}, [shift])
+    assert [row["answer"] for row in rows] == [WishAnswer.CANNOT.value]
+
+
+@pytest.mark.parametrize("published", [True, False])
+async def test_cancelled_shift_leaves_earlier_draft_wish_unchanged(session, published) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    draft = (await _places(service))["shift"]
+    next_week = date(2027, 1, 18)
+    later = (await service.get_week(STJERNESALEN, next_week, ADMIN)).shifts[0].shift_id
+    if published:
+        await service.publish_week(STJERNESALEN, next_week, ADMIN)
+    kari = Actor(uuid4(), volunteer_id=KARI)
+    await service.set_wishes(KARI, [(draft, WishAnswer.CAN)], kari)
+    await service.repository.cancel_shift(later)
+    with pytest.raises(ShiftCancelledError):
+        await service.set_wishes(KARI, [(draft, WishAnswer.WANT), (later, WishAnswer.WANT)], kari)
+    rows = await service.repository.wishes({KARI}, [draft, later])
+    assert [(r["shift_id"], r["answer"]) for r in rows] == [(draft, WishAnswer.CAN.value)]
+
+
+@pytest.mark.parametrize("published", [True, False])
+async def test_cancelled_shift_refuses_can_but_allows_withdrawal(session, published) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    shift = (await _places(service))["shift"]
+    kari = Actor(uuid4(), volunteer_id=KARI)
+    if published:
+        await session.execute(text('''
+            INSERT INTO public.volunteer_application_invites
+                (token, email, source, status, trial_shift_attended, trial_started_at, trial_ends_at,
+                 promoted_volunteer_id, trial_assignment_id, created_at)
+            SELECT 'trial-04', 'trial04@example.invalid', 'test', 'trial', false,
+                   '2027-01-03 12:00+01', '2027-01-25 12:00+01', 10, id, now()
+            FROM public.role_assignments WHERE volunteer_id = 10
+        '''))
+        await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+        await service.set_wishes(KARI, [(shift, WishAnswer.CAN)], kari)
+    await service.set_wishes(KARI, [(shift, WishAnswer.WANT)], kari)
+    await service.repository.cancel_shift(shift)
+    with pytest.raises(ShiftCancelledError):
+        await service.set_wishes(KARI, [(shift, WishAnswer.CAN)], kari)
+    await service.set_wishes(KARI, [(shift, WishAnswer.CANNOT)], kari)
+    rows = await service.repository.wishes({KARI}, [shift])
+    assert [row["answer"] for row in rows] == [WishAnswer.CANNOT.value]
+
+
+@pytest.mark.parametrize("back_to_draft", [False, True])
+async def test_legacy_wish_batch_rejects_publication_during_save(
+    e2e_engine, clean_database, monkeypatch, back_to_draft
+) -> None:
+    from tests.e2e.test_shifts_concurrency import NEXT_WEEK, _in_own_transaction, _shift_ids
+
+    async with e2e_engine.begin() as conn:
+        await conn.execute(text("TRUNCATE public.shift_venues, public.courses RESTART IDENTITY CASCADE"))
+
+    async def setup(service):
+        from app.db.session import current_session
+
+        await _seed(current_session())
+        await _setup_stjernesalen(service)
+        return await _shift_ids(service)
+
+    first, second = await _in_own_transaction(e2e_engine, setup)
+    kari = Actor(uuid4(), volunteer_id=KARI)
+
+    async def publish(service):
+        await service.publish_week(STJERNESALEN, NEXT_WEEK, ADMIN)
+        if back_to_draft:
+            await service.unpublish_week(STJERNESALEN, NEXT_WEEK, ADMIN)
+
+    async def save(service):
+        repo = service.repository
+        weeks_of = repo.weeks_of
+
+        async def publish_after_read(keys):
+            before = await weeks_of(keys)
+            monkeypatch.setattr(repo, "weeks_of", weeks_of)
+            await _in_own_transaction(e2e_engine, publish)
+            return before
+
+        monkeypatch.setattr(repo, "weeks_of", publish_after_read)
+        with pytest.raises(WeekChangedError):
+            await service.set_wishes(
+                KARI, [(first, WishAnswer.CAN), (second, WishAnswer.WANT)], kari
+            )
+        # Catch inside the transaction so a rollback cannot mask a partial save.
+        assert await repo.wishes({KARI}, [first, second]) == []
+
+    await _in_own_transaction(e2e_engine, save)
+
+    async def verify(service):
+        week = await service.get_week(STJERNESALEN, NEXT_WEEK, ADMIN)
+        assert week.shifts[0].requested_by == []
+        assert await service.repository.wishes({KARI}, [first, second]) == []
+
+    await _in_own_transaction(e2e_engine, verify)
+
+
+@pytest.mark.parametrize("published", [False, True])
+async def test_legacy_put_hides_missing_and_inaccessible_shifts_alike(
+    e2e_engine, clean_database, monkeypatch, published
+) -> None:
+    import httpx
+
+    from app.dependencies import get_shifts_service
+    from app.main import create_app
+
+    async with e2e_engine.begin() as conn:
+        await conn.execute(text("TRUNCATE public.shift_venues, public.courses RESTART IDENTITY CASCADE"))
+    async with AsyncSession(e2e_engine) as session, session.begin():
+        token = set_request_session(session)
+        try:
+            await _seed(session)
+            await _setup_stjernesalen(_service())
+            visible, hidden = (await session.scalars(
+                text("SELECT id FROM public.shifts ORDER BY starts_at")
+            )).all()
+            monday = date(2027, 1, 18)
+            if published:
+                repo = ShiftsRepository()
+                await repo.lock_week(GRONDAHLS, monday)
+                await repo.set_week_state(GRONDAHLS, monday, WeekState.PUBLISHED.value)
+            await session.execute(
+                text("UPDATE public.shifts SET group_id=3 WHERE id=:id"), {"id": hidden}
+            )
+        finally:
+            reset_request_session(token)
+
+    app = create_app()
+    app.dependency_overrides[get_shifts_service] = _service
+    bearer = app.state.container.mobile_card_service.sessions.build_token({"person_id": KARI})
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Authorization": f"Bearer {bearer}"},
+    )
+
+    async def refused(*ids):
+        answers = [{"shift_id": sid, "answer": "want"} for sid in ids]
+        result = await client.put("/api/v1/mobile-card/shifts/wishes", json={"answers": answers})
+        assert result.status_code == 404, result.text
+        return result.json()
+
+    absent = hidden + 10000
+    try:
+        async with client:
+            expected = await refused(hidden)
+            assert expected["data"]["item_id"] == hidden
+            assert await refused(absent, hidden) == expected
+            assert await refused(visible, hidden, absent) == expected
+            async with e2e_engine.begin() as conn:
+                await conn.execute(
+                    text("UPDATE public.shifts SET cancelled=true WHERE id=:id"), {"id": visible}
+                )
+            assert await refused(visible, hidden) == expected
+
+            # While the writer waits, a different session changes the hidden Week.
+            weeks_of = ShiftsRepository.weeks_of
+
+            async def bump_after_snapshot(repo, keys):
+                before = await weeks_of(repo, keys)
+                monkeypatch.setattr(ShiftsRepository, "weeks_of", weeks_of)
+                async with AsyncSession(e2e_engine) as other, other.begin():
+                    token = set_request_session(other)
+                    try:
+                        writer = ShiftsRepository()
+                        await writer.lock_week(GRONDAHLS, monday)
+                        await writer.bump_week(GRONDAHLS, monday, None)
+                    finally:
+                        reset_request_session(token)
+                return before
+
+            monkeypatch.setattr(ShiftsRepository, "weeks_of", bump_after_snapshot)
+            assert await refused(hidden) == expected
+            assert ShiftsRepository.weeks_of is weeks_of
+            async with e2e_engine.begin() as conn:
+                assert await conn.scalar(text("SELECT count(*) FROM public.shift_wishes")) == 0
+                await conn.execute(text("DELETE FROM public.shifts WHERE id=:id"), {"id": hidden})
+            assert await refused(visible, hidden, absent) == expected
+    finally:
+        await app.state.container.database_runtime_manager.aclose()
+
+
+@pytest.mark.parametrize("action", ["list", "save"])
+async def test_one_access_snapshot_per_visiting_ask_batch(session, monkeypatch, action) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    shift = (await _places(service))["shift"]
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    ola = Actor(uuid4(), volunteer_id=OLA)
+
+    # Visibility and the placement rules must agree even if a Trial changes during the request.
+    reads = []
+
+    def track(name):
+        original = getattr(service.repository, name)
+
+        async def read(ids, *args):
+            if ids == OLA or isinstance(ids, set) and OLA in ids:
+                reads.append("membership" if name != "trials" else "trial")
+            return await original(ids, *args)
+
+        monkeypatch.setattr(service.repository, name, read)
+
+    for name in ("member_group_ids", "memberships", "trials"):
+        track(name)
+    if action == "list":
+        assert await service.list_free_places(OLA, WEEK, FRIDAY, ola)
+    else:
+        await service.set_wishes(OLA, [(shift, WishAnswer.WANT)], ola)
+    assert sorted(reads) == ["membership", "trial"]
