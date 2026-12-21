@@ -168,3 +168,101 @@ async def test_sse_parsing_and_reasoning_retry(monkeypatch):
     out = [e async for e in svc._stream_generate([], "t", 1, "d")]
     assert seen == [True, False]
     assert [e["type"] for e in out] == ["delta", "response"]
+
+
+@pytest.mark.asyncio
+async def test_agent_get_volunteer_reports_photo_and_application_completeness():
+    from datetime import UTC, datetime
+    from sqlalchemy import insert
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.db.metadata import public_metadata
+    from app.db.session import reset_request_session, set_request_session
+    from app.domain.agent_chat.repository import AgentChatRepository
+    from app.domain.courses.tables import course_completions, courses
+    from app.domain.groups.tables import groups
+    from app.domain.role_assignments.tables import assignment_roles, role_assignments
+    from app.domain.volunteer_applications.tables import (
+        volunteer_application_invites,
+        volunteer_application_submissions,
+    )
+    from app.domain.volunteers.tables import (
+        volunteer_cards,
+        volunteer_next_of_kin,
+        volunteer_photos,
+        volunteer_records,
+    )
+
+    tables = [
+        groups,
+        assignment_roles,
+        role_assignments,
+        courses,
+        course_completions,
+        volunteer_records,
+        volunteer_photos,
+        volunteer_cards,
+        volunteer_next_of_kin,
+        volunteer_application_invites,
+        volunteer_application_submissions,
+    ]
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        execution_options={"schema_translate_map": {"public": None}},
+    )
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            lambda conn: public_metadata.create_all(conn, tables=tables)
+        )
+    async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+        token = set_request_session(session)
+        try:
+            now = datetime.now(UTC)
+            await session.execute(
+                insert(volunteer_records).values(
+                    id=1,
+                    first_name="Guste",
+                    last_name="Alesiute",
+                    email="guste@example.com",
+                    phone="+4791234567",
+                    birth_date=date(2001, 1, 2),
+                    gender="K",
+                    street_address="Gate 1",
+                    postal_code="5000",
+                    created_at=now,
+                )
+            )
+            await session.execute(
+                insert(volunteer_application_invites).values(
+                    id=266,
+                    token="tok",
+                    email="guste@example.com",
+                    source="public_signup",
+                    status="trial",
+                    trial_shift_attended=False,
+                    created_at=now,
+                    promoted_volunteer_id=1,
+                )
+            )
+            repo = AgentChatRepository()
+            without_photo = await repo.get_volunteer(1)
+            assert without_photo is not None
+            assert without_photo["has_photo"] is False
+            assert without_photo["missing_profile_fields"] == ["photo"]
+            assert without_photo["applications"][0]["profile_complete"] is False
+            assert without_photo["applications"][0]["missing_profile_fields"] == ["photo"]
+
+            await session.execute(
+                insert(volunteer_photos).values(
+                    volunteer_id=1, sha1="abc", filetype="jpg"
+                )
+            )
+            with_photo = await repo.get_volunteer(1)
+            assert with_photo is not None
+            assert with_photo["has_photo"] is True
+            assert with_photo["missing_profile_fields"] == []
+            assert with_photo["applications"][0]["profile_complete"] is True
+            assert with_photo["applications"][0]["missing_profile_fields"] == []
+        finally:
+            reset_request_session(token)
+    await engine.dispose()

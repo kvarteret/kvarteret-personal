@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 
+from app.shared.profile_completeness import missing_profile_field_labels
+
 
 # ── Enums ──────────────────────────────────────────────────────────
 
@@ -133,9 +135,10 @@ class TransitionResult:
 @dataclass(frozen=True, slots=True)
 class TransitionContext:
     actor_user_account_id: int | None = None
-    # Promotion requires the applicant-facing profile step, not merely the
-    # partial submission row created during public signup.
+    # Promotion requires either a submitted applicant profile or a complete
+    # linked volunteer profile, not merely the partial public signup row.
     has_complete_profile: bool = True
+    missing_profile_fields: tuple[str, ...] = ()
 
 
 # ── Public API ─────────────────────────────────────────────────────
@@ -170,8 +173,12 @@ def application_transition(
     # Promotion requires applicant details to create the volunteer.
     if action == ApplicationAction.PROMOTE:
         if not ctx.has_complete_profile:
+            labels = missing_profile_field_labels(
+                ctx.missing_profile_fields, locale="en"
+            )
+            suffix = f" Missing: {', '.join(labels)}." if labels else ""
             raise IllegalTransition(
-                "Cannot approve an application before the full profile is complete."
+                f"Cannot approve an application before the full profile is complete.{suffix}"
             )
 
     # Standard transitions.
