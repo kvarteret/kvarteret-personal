@@ -30,6 +30,8 @@ from app.domain.shifts.rules import (
     week_start,
 )
 from app.domain.shifts.service_base import ShiftsServiceBase
+from app.domain.shifts.service_board import check_staffing
+from app.domain.shifts.staffing_repository import is_stjernesalen
 
 
 class GroupSetupMixin(ShiftsServiceBase):
@@ -102,6 +104,7 @@ class GroupSetupMixin(ShiftsServiceBase):
         if not await self.repository.venue_exists(template.venue_id):
             raise InvalidInputError("venue_id", "unknown venue")
         check_place_count(len(template.places))
+        check_staffing(await is_stjernesalen(self.repository, template.group_id), template.places)
         template_id = await self.repository.save_template(
             template.template_id,
             {
@@ -170,6 +173,7 @@ class GroupSetupMixin(ShiftsServiceBase):
             for s in await self.repository.shifts_between({group_id}, range_starts, range_ends)
         }
         result = GenerateResult(created=[], skipped=[], blocked=[])
+        limited = await is_stjernesalen(self.repository, group_id)
         for template in templates:
             kinds = [p["place_kind"] for p in places if p["template_id"] == template["id"]]
             open_days = set(generation_dates(template["weekday"], first, last, closed))
@@ -179,9 +183,11 @@ class GroupSetupMixin(ShiftsServiceBase):
                     result.blocked.append(key)
                 elif key in existing:
                     result.skipped.append(key)
-                elif dry_run:
-                    result.created.append(key)
                 else:
+                    check_staffing(limited, kinds)
+                    if dry_run:
+                        result.created.append(key)
+                        continue
                     starts_at, ends_at = shift_times(
                         day, template["start_time"], template["end_time"]
                     )

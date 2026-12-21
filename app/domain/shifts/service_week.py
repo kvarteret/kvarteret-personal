@@ -46,7 +46,8 @@ from app.domain.shifts.rules import (
 from app.domain.shifts.tables import WeekState, WishAnswer
 from app.domain.shifts.repository import Row
 from app.domain.shifts.service_base import _check_open, _week_of
-from app.domain.shifts.service_board import BoardMixin
+from app.domain.shifts.service_board import BoardMixin, check_staffing
+from app.domain.shifts.staffing_repository import is_stjernesalen
 
 
 class WeekPlanningMixin(BoardMixin):
@@ -368,16 +369,19 @@ class WeekPlanningMixin(BoardMixin):
             for s in target_shifts
             if s["template_id"] is not None and not s["cancelled"]
         }
+        limited = await is_stjernesalen(self.repository, group_id)
         for shift in source_shifts:
             match = by_key.get((shift["template_id"], oslo_day(shift["starts_at"]).weekday()))
             if match is not None:
-                await self._copy_shift(source_facts, shift, match, actor)
+                await self._copy_shift(source_facts, shift, match, actor, limited)
         await self.repository.bump_week(group_id, target, actor.auth_user_id)
         return await self.get_week(group_id, target, actor)
 
-    async def _copy_shift(self, source: Facts, shift: Row, target: Row, actor: Actor) -> None:
+    async def _copy_shift(
+        self, source: Facts, shift: Row, target: Row, actor: Actor, limited: bool
+    ) -> None:
         places = [p for p in source.places.values() if p["shift_id"] == shift["id"]]
-        target_places = await self._copy_place_count(places, target["id"])
+        target_places = await self._copy_place_count(places, target["id"], limited)
         taken = {
             p["place_id"]
             for p in await self.repository.placements_on_shifts([target["id"]])
@@ -423,18 +427,22 @@ class WeekPlanningMixin(BoardMixin):
                 )
                 taken.add(place_id)
 
-    async def _copy_place_count(self, places: list[Row], target_id: int) -> list[Row]:
+    async def _copy_place_count(self, places: list[Row], target_id: int, limited: bool) -> list[Row]:
         """Gives the target shift as many places of each kind as ``places`` has. Only a place
         nobody is on is removed, and a shift keeps at least ``MIN_PLACES``. Returns the target's
         places."""
         wanted = Counter(p["place_kind"] for p in places)
         target_places = await self.repository.places([target_id])
         have = Counter(p["place_kind"] for p in target_places)
+        held = {p["place_id"] for p in await self.repository.placements_on_shifts([target_id])}
+        # A copy keeps occupied places even when the source asks for fewer.
+        check_staffing(limited, wanted.elements())
+        retained = Counter(p["place_kind"] for p in target_places if p["id"] in held)
+        check_staffing(limited, (wanted | retained).elements())
         for kind, count in wanted.items():
             for _ in range(count - have[kind]):
                 await self.repository.add_place(target_id, kind)
                 have[kind] += 1
-        held = {p["place_id"] for p in await self.repository.placements_on_shifts([target_id])}
         for place in reversed(target_places):
             kind = place["place_kind"]
             if (
@@ -459,6 +467,11 @@ class WeekPlanningMixin(BoardMixin):
             raise NotFoundError("Shift", shift_id)
         await self._require_leader(actor, shift["group_id"])
         _check_open(shift)
+        places = await self.repository.places([shift_id])
+        check_staffing(
+            await is_stjernesalen(self.repository, shift["group_id"]),
+            [p["place_kind"] for p in places] + [place_kind],
+        )
         await self._touch_week(shift, actor, by_leader=True, expected_version=expected_version)
         return await self.repository.add_place(shift_id, PlaceKind(place_kind).value)
 
@@ -472,7 +485,12 @@ class WeekPlanningMixin(BoardMixin):
         facts = await self._facts(shift)
         if any(p["place_id"] == place_id and not p["absent"] for p in facts.placements):
             raise PlaceTakenError()
-        check_place_count(sum(1 for p in facts.places.values() if p["shift_id"] == shift["id"]) - 1)
+        remaining = [
+            p["place_kind"] for pid, p in facts.places.items()
+            if p["shift_id"] == shift["id"] and pid != place_id
+        ]
+        check_place_count(len(remaining))
+        check_staffing(await is_stjernesalen(self.repository, shift["group_id"]), remaining)
         version = await self._touch_week(
             shift, actor, by_leader=True, expected_version=expected_version
         )
