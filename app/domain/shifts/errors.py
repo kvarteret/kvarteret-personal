@@ -1,4 +1,4 @@
-"""The 20 errors and 11 named warnings from the overview.
+"""The 20 errors and 12 named warnings from the overview.
 
 Errors carry data and an English message for the log, never text for the user. The API turns
 the error type into a status code and text. Warnings are returned with a result, never raised.
@@ -55,11 +55,15 @@ class AlreadyOnShiftError(ShiftsError):
 
 
 class OverlappingShiftError(ShiftsError):
-    """The volunteer holds a place on another shift at the same time, in any group."""
+    """The volunteer holds a place on another shift at the same time, in any group.
 
-    def __init__(self, shift_id: int) -> None:
+    ``unpublished`` is set for the volunteer when that shift's week is still a draft: they do not
+    see the shift in their own list, so the app says why they are blocked."""
+
+    def __init__(self, shift_id: int, *, unpublished: bool = False) -> None:
         super().__init__(f"The volunteer is already on shift {shift_id} at that time.")
         self.shift_id = shift_id
+        self.unpublished = unpublished
 
 
 class NotInPoolError(ShiftsError):
@@ -126,10 +130,11 @@ class PlaceKindNotAllowedError(ShiftsError):
 
 
 class InvalidInputError(ShiftsError):
+    """``reason`` is English text for the log, so it is only in the message, not in the data."""
+
     def __init__(self, field: str, reason: str) -> None:
         super().__init__(f"Invalid {field}: {reason}")
         self.field = field
-        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +158,15 @@ class NoApprovedVolunteerOnShiftWarning:
     """Only people in training on the shift. Clears when an approved volunteer is placed."""
 
     shift_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class NoTrainerOnShiftWarning:
+    """Someone in training or on trial is on the shift, and nobody on it takes training shifts
+    for that place kind. Clears when someone who does is placed on the shift."""
+
+    shift_id: int
+    place_kind: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +253,7 @@ ShiftWarning = (
     PrerequisiteOverriddenWarning
     | SkiftlederInTrainingWarning
     | NoApprovedVolunteerOnShiftWarning
+    | NoTrainerOnShiftWarning
     | MultipleShiftsInWeekWarning
     | MultipleShiftsOnDayWarning
     | ShiftUncoveredWarning

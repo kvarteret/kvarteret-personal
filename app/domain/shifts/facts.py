@@ -24,11 +24,21 @@ from app.domain.shifts.rules import (
     week_start,
 )
 from app.domain.shifts.tables import WeekState, WishAnswer
-from app.shared.semester import get_current_semester_code
+from app.shared.semester import get_current_semester_code, get_next_semester_code
 
 
 def semester_of(day: date) -> int:
     return get_current_semester_code(datetime.combine(day, time(12), tzinfo=OSLO))
+
+
+def verv_semesters(day: date, today: date | None) -> set[int]:
+    """The semesters whose verv count for ``day``. Planning ahead into the next semester (in
+    December for January, in June for August), a verv in today's semester counts too: next
+    semester's verv are often registered only when it starts. Not further ahead than that."""
+    semesters = {semester_of(day)}
+    if today is not None and get_next_semester_code(semester_of(today)) == semester_of(day):
+        semesters.add(semester_of(today))
+    return semesters
 
 
 def oslo_day(moment: datetime) -> date:
@@ -74,6 +84,16 @@ def whole_shift(shift: Row) -> TimeSpan:
     return TimeSpan(shift["id"], shift["starts_at"], shift["ends_at"])
 
 
+def trial_for(
+    trials: list[Row], shift: Row, tree: dict[int, tuple[int | None, str]]
+) -> Row | None:
+    chain = set(ancestors(shift["group_id"], tree))
+    return next(
+        (t for t in trials if t["group_id"] in chain and shift["starts_at"] < t["trial_ends_at"]),
+        None,
+    )
+
+
 _STATUS_RANK = {QualificationStatus.APPROVED: 2, QualificationStatus.IN_TRAINING: 1}
 
 
@@ -97,11 +117,23 @@ class Facts:
     weeks_off: dict[tuple[int, date], Row]
     # Placements of the volunteers on any shift near these shifts, from every group.
     nearby: list[Row]
+    # volunteer -> their applications on trial (read from the applications module)
+    trials: dict[int, list[Row]]
+    # The day the facts were loaded on, for which verv count (see ``verv_semesters``).
+    today: date | None = None
 
     @classmethod
     async def load(
-        cls, repo: ShiftsRepository, shift_rows: list[Row], volunteer_ids: set[int]
+        cls,
+        repo: ShiftsRepository,
+        shift_rows: list[Row],
+        volunteer_ids: set[int],
+        *,
+        today: date,
+        board: tuple[int, date] | None = None,
     ) -> Facts:
+        """``board`` is a group and the Monday of a week to load for even without shifts there:
+        qualifications, courses and weeks off don't depend on the shifts."""
         tree = await repo.group_tree()
         shift_map = {row["id"]: row for row in shift_rows}
         shift_ids = list(shift_map)
@@ -111,6 +143,9 @@ class Facts:
 
         group_ids = {row["group_id"] for row in shift_rows}
         mondays = {week_start(oslo_day(row["starts_at"])) for row in shift_rows}
+        if board is not None:
+            group_ids.add(board[0])
+            mondays.add(board[1])
         week_states = await repo.week_states({(g, m) for g in group_ids for m in mondays})
 
         pool_groups: dict[int, set[int]] = {}
@@ -120,8 +155,11 @@ class Facts:
             pool_groups[group_id] = descendants(root, tree)
 
         semesters = {semester_of(oslo_day(row["starts_at"])) for row in shift_rows}
+        verv_terms = set().union(
+            *(verv_semesters(oslo_day(row["starts_at"]), today) for row in shift_rows)
+        )
         memberships: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
-        for row in await repo.memberships(volunteer_ids, semesters):
+        for row in await repo.memberships(volunteer_ids, verv_terms):
             memberships[row["volunteer_id"]][row["semester"]].add(row["group_id"])
 
         chains = {g: set(ancestors(g, tree)) for g in group_ids}
@@ -130,7 +168,7 @@ class Facts:
         required = {}
         for group_id, chain in chains.items():
             required[group_id] = [
-                MissingCourse(row["id"])
+                MissingCourse(row["id"], row["name"])
                 for row in await repo.required_courses(chain)
             ]
         course_ids = {c.course_id for courses in required.values() for c in courses}
@@ -160,6 +198,9 @@ class Facts:
                 volunteer_ids, first_monday - timedelta(days=1), last_monday + timedelta(days=8)
             )
         volunteers = {row["id"]: row for row in await repo.volunteers(volunteer_ids)}
+        trials: dict[int, list[Row]] = defaultdict(list)
+        for row in await repo.trials(volunteer_ids):
+            trials[row["volunteer_id"]].append(row)
         return cls(
             tree=tree,
             shifts=shift_map,
@@ -176,6 +217,8 @@ class Facts:
             weekday_wishes=weekday_wishes,
             weeks_off=weeks_off,
             nearby=nearby,
+            trials=trials,
+            today=today,
         )
 
     def week_state(self, shift: Row) -> WeekState:
@@ -183,14 +226,25 @@ class Facts:
         return WeekState(self.week_states.get((shift["group_id"], monday), WeekState.DRAFT))
 
     def in_pool(self, volunteer_id: int, shift: Row) -> bool:
-        semester = semester_of(oslo_day(shift["starts_at"]))
-        groups = self.memberships.get(volunteer_id, {}).get(semester, set())
+        by_semester = self.memberships.get(volunteer_id, {})
+        groups = set().union(
+            *(
+                by_semester.get(s, set())
+                for s in verv_semesters(oslo_day(shift["starts_at"]), self.today)
+            )
+        )
         return bool(groups & self.pool_groups[shift["group_id"]])
+
+    def trial(self, volunteer_id: int, shift: Row) -> Row | None:
+        """The volunteer's trial that covers the shift: a trial verv in the shift's group or a
+        group above it, ending after the shift starts."""
+        return trial_for(self.trials.get(volunteer_id, []), shift, self.tree)
 
     def qualification(
         self, volunteer_id: int, shift: Row, place_kind: PlaceKind
     ) -> QualificationStatus | None:
-        """The best status for the place kind in the shift's group or a group above it."""
+        """The best status for the place kind in the shift's group or a group above it. Someone
+        on trial counts as in training, except on skiftleder places."""
         chain = set(ancestors(shift["group_id"], self.tree))
         found = [
             QualificationStatus(row["status"])
@@ -199,7 +253,34 @@ class Facts:
             and row["group_id"] in chain
             and row["place_kind"] == place_kind.value
         ]
+        if place_kind is not PlaceKind.SKIFTLEDER and self.trial(volunteer_id, shift):
+            found.append(QualificationStatus.IN_TRAINING)
         return max(found, key=_STATUS_RANK.__getitem__, default=None)
+
+    def approved_and_trains(
+        self, volunteer_id: int, shift: Row
+    ) -> tuple[frozenset[PlaceKind], frozenset[PlaceKind]]:
+        """The place kinds the volunteer is approved for in the shift's group or above, and those
+        of them they take training shifts for.
+
+        Only approved skiftledere train new skjenkere: the choice is kept on the skjenker
+        qualification, but counts only for someone who is also an approved skiftleder.
+        """
+        chain = set(ancestors(shift["group_id"], self.tree))
+        approved: set[PlaceKind] = set()
+        trains: set[PlaceKind] = set()
+        for row in self.qualifications:
+            if row["volunteer_id"] != volunteer_id or row["group_id"] not in chain:
+                continue
+            if row["status"] != QualificationStatus.APPROVED.value:
+                continue
+            kind = PlaceKind(row["place_kind"])
+            approved.add(kind)
+            if row.get("takes_trainees", True):
+                trains.add(kind)
+        if PlaceKind.SKIFTLEDER not in approved:
+            trains.discard(PlaceKind.SKJENKER)
+        return frozenset(approved), frozenset(trains)
 
     def missing_courses(self, volunteer_id: int, shift: Row) -> tuple[MissingCourse, ...]:
         semester = semester_of(oslo_day(shift["starts_at"]))
@@ -208,7 +289,8 @@ class Facts:
             for course_id, completed in self.completions.get(volunteer_id, [])
             if course_is_valid(completed, semester)
         }
-        return tuple(c for c in self.required[shift["group_id"]] if c.course_id not in valid)
+        required = self.required.get(shift["group_id"], [])
+        return tuple(c for c in required if c.course_id not in valid)
 
     def wish(self, volunteer_id: int, shift: Row) -> WishAnswer | None:
         answer = self.wishes.get((volunteer_id, shift["id"]))
@@ -249,11 +331,14 @@ class Facts:
             and p["id"] not in ignore
             for p in self.placements
         )
+        # A volunteer who reported absence still answers for that shift until someone takes
+        # their place, so it keeps blocking shifts at the same time that they pick themselves.
+        # A leader who places them elsewhere has decided.
         other_spans = tuple(
             TimeSpan(p["shift_id"], p["arrives_at"] or p["starts_at"], p["leaves_at"] or p["ends_at"])
             for p in self.nearby
             if p["volunteer_id"] == volunteer_id
-            and not p["absent"]
+            and (not by_leader or not p["absent"])
             and p["shift_id"] != shift["id"]
             and p["id"] not in ignore
         )
@@ -277,6 +362,7 @@ class Facts:
             other_spans=other_spans,
             wish=self.wish(volunteer_id, shift),
             week_off=self.week_off(volunteer_id, shift),
+            on_trial=self.trial(volunteer_id, shift) is not None,
         )
 
     def coverage(self, shift_id: int) -> list[PlaceCoverage]:

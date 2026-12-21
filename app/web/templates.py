@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from fastapi.templating import Jinja2Templates
 from jinja2 import pass_context
 
+from app.shared.semester import get_current_semester_code
 from app.web.i18n import get_template_gettext, get_template_ngettext
 
 
@@ -41,6 +42,38 @@ def asset_url(context, path: str) -> str:
     return f"{url}?v={version}" if version else url
 
 
+_CONTRACT_SIGNED_LABELS: dict[str, tuple[str, str]] = {
+    "nb": ("Interngoder", "Godkjent kontrakt"),
+    "en": ("Internal benefits", "Approved contract"),
+}
+
+
+def contract_signed_labels(locale: str | None = None) -> tuple[str, str]:
+    """Return ``(active_semester_label, inactive_semester_label)`` for *locale*."""
+    normalized = (locale or "nb").split("-", 1)[0].lower()
+    if normalized == "en":
+        return _CONTRACT_SIGNED_LABELS["en"]
+    return _CONTRACT_SIGNED_LABELS["nb"]
+
+
+def contract_signed_label(
+    semester_code: int | None = None,
+    current_semester_code: int | None = None,
+    *,
+    locale: str | None = None,
+) -> str:
+    """Return the signed-assignment label for active vs. non-active semesters."""
+    active_label, inactive_label = contract_signed_labels(locale)
+    active_semester = (
+        current_semester_code
+        if current_semester_code is not None
+        else get_current_semester_code()
+    )
+    if semester_code is not None and semester_code != active_semester:
+        return inactive_label
+    return active_label
+
+
 templates = Jinja2Templates(directory="app/templates")
 templates.env.add_extension("jinja2.ext.i18n")
 templates.env.install_gettext_callables(
@@ -50,3 +83,6 @@ templates.env.install_gettext_callables(
 )
 templates.env.globals["format_datetime_oslo"] = format_datetime_oslo
 templates.env.globals["asset_url"] = asset_url
+templates.env.globals["contract_signed_labels"] = contract_signed_labels
+templates.env.globals["contract_signed_label"] = contract_signed_label
+templates.env.globals["get_current_semester_code"] = get_current_semester_code

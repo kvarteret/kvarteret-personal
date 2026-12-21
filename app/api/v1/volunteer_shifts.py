@@ -10,8 +10,8 @@ warnings are codes with data (see ``shifts_responses``); the app shows the text.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
-from typing import Annotated
+from datetime import date, datetime
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response, status
@@ -24,19 +24,23 @@ from app.api.v1.shifts_responses import (
     error_body,
     warning_bodies,
 )
-from app.dependencies import get_mobile_card_service, get_shifts_service
+from app.dependencies import (
+    get_mobile_card_service,
+    get_qualifications_service,
+    get_shifts_service,
+)
 from app.domain.mobile_card.errors import MobileCardInvalidAccessCodeError
 from app.domain.mobile_card.service import MobileCardService
-from app.domain.qualifications.tables import PlaceKind
-from app.domain.shifts.errors import InvalidInputError, NotPermittedError
-from app.domain.shifts.models import Actor, PlacementResult
+from app.domain.qualifications import errors as qualification_errors
+from app.domain.qualifications.service import QualificationsService
+from app.domain.qualifications.tables import PlaceKind, QualificationStatus
+from app.domain.shifts.errors import InvalidInputError, NotFoundError, NotPermittedError
+from app.domain.shifts.models import Actor, FreePlace, PlacementResult
 from app.domain.shifts.service import ShiftsService
 from app.domain.shifts.tables import WishAnswer
 
 RENEWED_TOKEN_HEADER = "X-Mobile-Card-Session-Token"
 OSLO = ZoneInfo("Europe/Oslo")
-FREE_PLACES_DEFAULT_DAYS = 14
-FREE_PLACES_MAX_DAYS = 62
 MAX_WISHES = 400
 MAX_TEXT = 280
 
@@ -113,6 +117,8 @@ class GroupOut(_Out):
 
 
 class FreePlaceOut(_Out):
+    """The free places of one kind on one shift. ``place_id`` is the one to take."""
+
     place_id: int
     place_kind: PlaceKind
     shift_id: int
@@ -121,6 +127,44 @@ class FreePlaceOut(_Out):
     venue: str
     starts_at: datetime
     ends_at: datetime
+    free: int
+    # Whether the volunteer may take one now, and if not, why, as codes.
+    allowed: bool
+    refusals: list[ShiftsErrorBody]
+    # "take": take it with POST /places/{place_id}/placement. "request": ask for the shift by
+    # answering "want" with PUT /wishes; a leader decides. Null: neither.
+    action: Literal["take", "request"] | None
+    # Whether the volunteer has asked for the shift already.
+    requested: bool
+
+    @classmethod
+    def of(cls, place: FreePlace) -> FreePlaceOut:
+        return cls(
+            place_id=place.place_id,
+            place_kind=place.place_kind,
+            shift_id=place.shift_id,
+            group_id=place.group_id,
+            title=place.title,
+            venue=place.venue,
+            starts_at=place.starts_at,
+            ends_at=place.ends_at,
+            free=place.free,
+            allowed=not place.refusals,
+            refusals=[error_body(r) for r in place.refusals],
+            action=place.action,
+            requested=place.requested,
+        )
+
+
+class TrainingPartnerOut(_Out):
+    name: str
+    place_kind: PlaceKind
+
+
+class OwnTrainingOut(_Out):
+    # "trainer": the people they train; "trainee": who trains them (may be empty).
+    role: Literal["trainer", "trainee"]
+    people: list[TrainingPartnerOut]
 
 
 class OwnPlacementOut(_Out):
@@ -136,6 +180,8 @@ class OwnPlacementOut(_Out):
     arrives_at: datetime | None
     leaves_at: datetime | None
     absent: bool
+    # Set on a training shift.
+    training: OwnTrainingOut | None = None
 
 
 class PlacementOut(_Out):
@@ -195,7 +241,7 @@ class WeekNoteIn(_In):
     note: str | None = Field(default=None, max_length=MAX_TEXT)
 
 
-def _result(result: PlacementResult) -> PlacementResultOut:
+def placement_result_out(result: PlacementResult) -> PlacementResultOut:
     return PlacementResultOut(
         placement=PlacementOut.model_validate(result.placement),
         warnings=warning_bodies(result.warnings),
@@ -232,15 +278,13 @@ async def list_free_places(
     last: date | None = None,
 ) -> list[FreePlaceOut]:
     """Places nobody holds in published weeks of the volunteer's groups, from ``first`` (default
-    today) to ``last`` (default two weeks on), at most 62 days."""
+    today) to ``last`` (default: no end, since only published weeks have free places). One row
+    per shift and place kind, with how many are free and whether the volunteer may take one."""
     first = first or _today()
-    last = last or first + timedelta(days=FREE_PLACES_DEFAULT_DAYS - 1)
-    if last < first:
+    if last is not None and last < first:
         raise InvalidInputError("last", "must not be before first")
-    if (last - first).days >= FREE_PLACES_MAX_DAYS:
-        raise InvalidInputError("last", f"at most {FREE_PLACES_MAX_DAYS} days")
     places = await service.list_free_places(_vid(actor), first, last, actor)
-    return [FreePlaceOut.model_validate(p) for p in places]
+    return [FreePlaceOut.of(p) for p in places]
 
 
 @router.get(
@@ -282,8 +326,9 @@ async def check_place(actor: Volunteer, service: Service, place_id: int) -> Chec
     responses=_ERRORS,
 )
 async def take_place(actor: Volunteer, service: Service, place_id: int) -> PlacementResultOut:
-    """Take a free place in a published week. The volunteer's answer for the shift becomes want."""
-    return _result(await service.place_volunteer(place_id, _vid(actor), actor))
+    """Take a free place in a published week. The volunteer's answer for the shift becomes
+    can, unless it already was want."""
+    return placement_result_out(await service.place_volunteer(place_id, _vid(actor), actor))
 
 
 @router.post(
@@ -376,3 +421,63 @@ async def set_week_note(
     Any day of the week will do. An empty note removes it."""
     await service.set_week_note(_vid(actor), week, payload.note, actor)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# Training
+
+
+class OwnQualificationOut(_Out):
+    group_id: int
+    place_kind: PlaceKind
+    status: QualificationStatus
+    # Takes training shifts for this place kind: as skiftleder, training a skiftleder; as
+    # skjenker or kokk, training new members.
+    takes_trainees: bool
+
+
+class TakesTraineesIn(_In):
+    takes_trainees: bool
+
+
+Qualifications = Annotated[QualificationsService, Depends(get_qualifications_service)]
+
+
+@router.get(
+    "/qualifications",
+    response_model=list[OwnQualificationOut],
+    operation_id="listMyShiftQualifications",
+    responses=_ERRORS,
+)
+async def list_qualifications(
+    actor: Volunteer, qualifications: Qualifications
+) -> list[OwnQualificationOut]:
+    """The volunteer's own qualifications, with whether they take training shifts."""
+    rows = await qualifications.list_own_qualifications(_vid(actor))
+    return [OwnQualificationOut.model_validate(q) for q in rows]
+
+
+@router.put(
+    "/qualifications/{group_id}/{place_kind}/takes-trainees",
+    response_model=OwnQualificationOut,
+    operation_id="setMyShiftTakesTrainees",
+    responses=_ERRORS,
+)
+async def set_takes_trainees(
+    actor: Volunteer,
+    qualifications: Qualifications,
+    group_id: int,
+    place_kind: PlaceKind,
+    payload: TakesTraineesIn,
+) -> OwnQualificationOut:
+    """Turn training shifts on or off for yourself. On from the start."""
+    try:
+        saved = await qualifications.set_takes_trainees(
+            volunteer_id=_vid(actor),
+            place_kind=place_kind,
+            group_id=group_id,
+            takes_trainees=payload.takes_trainees,
+            own_volunteer_id=_vid(actor),
+        )
+    except qualification_errors.QualificationNotFoundError as exc:
+        raise NotFoundError("Qualification", group_id) from exc
+    return OwnQualificationOut.model_validate(saved)

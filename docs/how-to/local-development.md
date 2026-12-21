@@ -65,6 +65,12 @@ and external service credentials.
 
 The harness uses `scripts/dev/seed_synthetic.py` unless
 `seeds/dev-snapshot.sql` exists. The synthetic seed is fake and deterministic.
+On top of it, `scripts/dev/seed_shifts.py` adds Skiftlista's bars, volunteers
+and weeks, once.
+
+Both seeds refuse a database that holds anyone who could be a real person. They
+also refuse one that is not on your machine, unless `DEV_SEED_CONFIRM` is the
+whole target the refusal prints.
 
 Maintainers with production access may generate an anonymized snapshot:
 

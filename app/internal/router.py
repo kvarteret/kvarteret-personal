@@ -5,10 +5,11 @@ import secrets
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 
 from app.config import Settings
-from app.dependencies import get_email_outbox_service, get_settings
+from app.dependencies import get_email_outbox_service, get_settings, get_shifts_service
 from app.email_outbox_service import EmailOutboxService
 from app.db.session import commit_request_session, current_session
 from app.domain.recruitment_digest.service import RecruitmentDigestService
+from app.domain.shifts.service import ShiftsService
 from app.warehouse_counts import refresh_counts
 
 router = APIRouter()
@@ -68,3 +69,19 @@ async def enqueue_recruiter_digests(
     queued = await RecruitmentDigestService(email_outbox=service).enqueue_daily_digests()
     await commit_request_session()
     return {"queued": queued}
+
+
+@router.get("/internal/cron/delete-old-shift-messages", include_in_schema=False)
+async def delete_old_shift_messages(
+    authorization: str | None = Header(default=None),
+    settings: Settings = Depends(get_settings),
+    service: ShiftsService = Depends(get_shifts_service),
+) -> dict[str, int]:
+    if not settings.cron_secret:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+    expected = f"Bearer {settings.cron_secret}"
+    if authorization is None or not secrets.compare_digest(authorization, expected):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+    deleted = await service.delete_old_messages()
+    await commit_request_session()
+    return {"absence_messages": deleted.absence_messages, "week_notes": deleted.week_notes}
