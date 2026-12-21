@@ -215,7 +215,8 @@ shift_wishes = Table(
         primary_key=True,
     ),
     _volunteer_id(primary_key=True),
-    Column("answer", Text, nullable=False),
+    Column("answer", Text, nullable=True),
+    Column("inherit", Boolean, nullable=False, server_default=false()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     CheckConstraint(_one_of("answer", WishAnswer), name="shift_wishes_answer_valid"),
 )

@@ -112,7 +112,7 @@ class Facts:
     # group -> required courses for the group and the groups above it
     required: dict[int, list[MissingCourse]]
     completions: dict[int, list[tuple[int, int]]]
-    wishes: dict[tuple[int, int], str]
+    wishes: dict[tuple[int, int], str | None]
     weekday_wishes: dict[tuple[int, int, int], str]
     weeks_off: dict[tuple[int, date], Row]
     # Placements of the volunteers on any shift near these shifts, from every group.
@@ -179,6 +179,7 @@ class Facts:
         wishes = {
             (row["volunteer_id"], row["shift_id"]): row["answer"]
             for row in await repo.wishes(volunteer_ids, shift_ids)
+            if not row.get("inherit")
         }
         weekday_wishes = {
             (row["volunteer_id"], row["semester"], row["weekday"]): row["answer"]
@@ -294,7 +295,7 @@ class Facts:
 
     def wish(self, volunteer_id: int, shift: Row) -> WishAnswer | None:
         answer = self.wishes.get((volunteer_id, shift["id"]))
-        if answer is None:
+        if (volunteer_id, shift["id"]) not in self.wishes:
             day = oslo_day(shift["starts_at"])
             answer = self.weekday_wishes.get((volunteer_id, semester_of(day), day.weekday()))
         return WishAnswer(answer) if answer else None

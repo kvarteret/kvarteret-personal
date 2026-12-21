@@ -12,7 +12,8 @@ from __future__ import annotations
 from app.domain.shifts.service_week import WeekPlanningMixin
 from app.domain.shifts.service_volunteer import VolunteerMixin
 from app.domain.shifts.service_setup import GroupSetupMixin
+from app.domain.shifts.service_wishes import DraftWishesMixin
 
 
-class ShiftsService(WeekPlanningMixin, VolunteerMixin, GroupSetupMixin):
+class ShiftsService(WeekPlanningMixin, VolunteerMixin, GroupSetupMixin, DraftWishesMixin):
     """The shifts service."""

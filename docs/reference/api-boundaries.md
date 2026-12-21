@@ -59,6 +59,13 @@ session as the rest of mobile-card and acts only for the session's volunteer.
 Errors and warnings are `{"code", "data"}` objects, never text, so the app owns
 the Norwegian and English wording (`app/api/v1/shifts_responses.py`).
 
+Draft Wishes use `POST /api/v1/mobile-card/shifts/wishes/snapshot` to read the selected
+Shifts and `PUT /api/v1/mobile-card/shifts/wishes/draft` to save matching revisions
+together. An explicit blank has a null answer and `inherit=false`. For undo, send the
+previous answers and inheritance flags with the revisions returned by the latest save.
+Refresh after a conflict or an uncertain save. Existing clients can keep using the
+original Wishes route.
+
 ### Now-playing API
 
 `GET /api/now-playing`
