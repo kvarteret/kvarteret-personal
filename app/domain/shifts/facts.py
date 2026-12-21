@@ -98,6 +98,44 @@ _STATUS_RANK = {QualificationStatus.APPROVED: 2, QualificationStatus.IN_TRAINING
 
 
 @dataclass(slots=True)
+class VolunteerAccess:
+    """One Volunteer's visibility and placement checks share a request-local snapshot."""
+
+    volunteer_id: int
+    today: date
+    tree: dict[int, tuple[int | None, str]]
+    memberships: list[Row]
+    trials: list[Row]
+    own: dict[int, set[int]]
+    askable: dict[int, set[int]]
+
+    @classmethod
+    async def load(
+        cls, repo: ShiftsRepository, volunteer_id: int, today: date,
+        shifts: list[Row], settings: list[Row],
+    ) -> VolunteerAccess:
+        tree = await repo.group_tree()
+        terms = {
+            semester_of(day): verv_semesters(day, today)
+            for day in {oslo_day(s["starts_at"]) for s in shifts}
+        }
+        memberships = await repo.memberships({volunteer_id}, set().union(*terms.values()))
+        trials = await repo.trials({volunteer_id})
+        own, askable = {}, {}
+        for semester, eligible in terms.items():
+            groups = {m["group_id"] for m in memberships if m["semester"] in eligible}
+            own[semester] = {
+                s["group_id"] for s in settings if descendants(s["group_id"], tree) & groups
+            }
+            # A Volunteer on Trial may only Ask in their own Bar.
+            askable[semester] = own[semester] | {
+                s["group_id"] for s in settings
+                if not trials and descendants(s["pool_group_id"] or s["group_id"], tree) & groups
+            }
+        return cls(volunteer_id, today, tree, memberships, trials, own, askable)
+
+
+@dataclass(slots=True)
 class Facts:
     tree: dict[int, tuple[int | None, str]]
     shifts: dict[int, Row]
@@ -131,10 +169,11 @@ class Facts:
         *,
         today: date,
         board: tuple[int, date] | None = None,
+        access: VolunteerAccess | None = None,
     ) -> Facts:
         """``board`` is a group and the Monday of a week to load for even without shifts there:
         qualifications, courses and weeks off don't depend on the shifts."""
-        tree = await repo.group_tree()
+        tree = access.tree if access else await repo.group_tree()
         shift_map = {row["id"]: row for row in shift_rows}
         shift_ids = list(shift_map)
         places = {row["id"]: row for row in await repo.places(shift_ids)}
@@ -159,7 +198,11 @@ class Facts:
             *(verv_semesters(oslo_day(row["starts_at"]), today) for row in shift_rows)
         )
         memberships: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
-        for row in await repo.memberships(volunteer_ids, verv_terms):
+        remaining = volunteer_ids - {access.volunteer_id} if access else volunteer_ids
+        member_rows = await repo.memberships(remaining, verv_terms) if remaining else []
+        if access:
+            member_rows.extend(access.memberships)
+        for row in member_rows:
             memberships[row["volunteer_id"]][row["semester"]].add(row["group_id"])
 
         chains = {g: set(ancestors(g, tree)) for g in group_ids}
@@ -199,7 +242,10 @@ class Facts:
             )
         volunteers = {row["id"]: row for row in await repo.volunteers(volunteer_ids)}
         trials: dict[int, list[Row]] = defaultdict(list)
-        for row in await repo.trials(volunteer_ids):
+        trial_rows = await repo.trials(remaining) if remaining else []
+        if access:
+            trial_rows.extend(access.trials)
+        for row in trial_rows:
             trials[row["volunteer_id"]].append(row)
         return cls(
             tree=tree,
