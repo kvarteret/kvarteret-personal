@@ -73,6 +73,25 @@ class WeekPlanningMixin(BoardMixin):
             monday += timedelta(days=7)
         return result
 
+    async def find_helper(self, place_id: int, name: str, actor: Actor) -> list[dict[str, int | str]]:
+        _, shift = await self._shift_of_place(place_id)
+        await self._require_leader(actor, shift["group_id"])
+        await self._require_enabled(shift["group_id"])
+        matches = await self.repository.named_helpers(" ".join(name.split()))
+        if len(matches) != 1:
+            return []
+        person = matches[0]
+        facts = await self._facts(shift, person["id"])
+        check = check_placement(
+            facts.placement_facts(
+                place_id=place_id, volunteer_id=person["id"], by_leader=True, now=self._clock()
+            ),
+            override=True,
+        )
+        if check.refusals or facts.in_pool(person["id"], shift):
+            return []
+        return [{"volunteer_id": person["id"], "name": f"{person['first_name']} {person['last_name']}"}]
+
     async def check_placement(self, place_id: int, volunteer_id: int, actor: Actor) -> CheckResult:
         _place, shift = await self._shift_of_place(place_id)
         by_leader = await self._leads(actor, shift["group_id"])
