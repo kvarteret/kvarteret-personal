@@ -1,4 +1,4 @@
-"""The 20 errors and 12 named warnings from the overview.
+"""Named Shift errors and warnings.
 
 Errors carry data and an English message for the log, never text for the user. The API turns
 the error type into a status code and text. Warnings are returned with a result, never raised.
@@ -115,6 +115,12 @@ class WeekStartedError(ShiftsError):
 
 class ShiftEndedError(ShiftsError):
     """Absence is reported or withdrawn after the shift."""
+
+
+class WishChangedError(ShiftsError):
+    def __init__(self, shift_id: int) -> None:
+        super().__init__(f"The Wish for Shift {shift_id} changed after the selection was read.")
+        self.shift_id = shift_id
 
 
 class WeekChangedError(ShiftsError):

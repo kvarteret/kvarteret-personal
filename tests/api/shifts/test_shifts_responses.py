@@ -16,6 +16,7 @@ from app.domain.shifts.errors import (
     PrerequisiteNotMetError,
     ShiftsError,
     WeekChangedError,
+    WishChangedError,
 )
 
 
@@ -29,7 +30,8 @@ def _error_classes() -> list[type[ShiftsError]]:
 
 def test_every_error_has_its_own_snake_case_code() -> None:
     codes = [code_of(cls) for cls in _error_classes()]
-    assert len(codes) == 20
+    assert len(codes) == 21
+    assert code_of(WishChangedError) == "wish_changed"
     assert len(set(codes)) == len(codes)
     assert all(code == code.lower() and " " not in code for code in codes)
     assert code_of(PrerequisiteNotMetError) == "prerequisite_not_met"
@@ -41,12 +43,16 @@ def test_status_codes() -> None:
     assert status_of(NotFoundError("Shift", 1)) == 404
     assert status_of(InvalidInputError("note", "too long")) == 422
     assert status_of(WeekChangedError(5)) == 409
+    assert status_of(WishChangedError(42)) == 409
 
 
 def test_errors_carry_their_data() -> None:
     body = error_body(PrerequisiteNotMetError(course_id=3))
     assert body.model_dump() == {"code": "prerequisite_not_met", "data": {"course_id": 3}}
     assert error_body(WeekChangedError(5)).data == {"version": 5}
+    stale = WishChangedError(42)
+    assert error_body(stale).data == {"shift_id": 42}
+    assert "Shift 42" in str(stale)
 
 
 def test_a_refusal_inside_a_warning_is_a_code_too() -> None:
