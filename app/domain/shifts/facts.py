@@ -97,6 +97,40 @@ def trial_for(
 _STATUS_RANK = {QualificationStatus.APPROVED: 2, QualificationStatus.IN_TRAINING: 1}
 
 
+def best_qualification(
+    qualifications: list[Row], place_kind: PlaceKind, on_trial: bool
+) -> QualificationStatus | None:
+    """Best applicable status. A trial counts as training except on skiftleder places."""
+    found = [
+        QualificationStatus(row["status"]) for row in qualifications
+        if row["place_kind"] == place_kind.value
+    ]
+    if place_kind is not PlaceKind.SKIFTLEDER and on_trial:
+        found.append(QualificationStatus.IN_TRAINING)
+    return max(found, key=_STATUS_RANK.__getitem__, default=None)
+
+
+def approved_and_trains(
+    qualifications: list[Row],
+) -> tuple[frozenset[PlaceKind], frozenset[PlaceKind]]:
+    """Approved kinds and those the volunteer takes trainees for in this group chain.
+
+    Only approved skiftledere train new skjenkere. The choice lives on the skjenker qualification.
+    """
+    approved: set[PlaceKind] = set()
+    trains: set[PlaceKind] = set()
+    for row in qualifications:
+        if row["status"] != QualificationStatus.APPROVED.value:
+            continue
+        kind = PlaceKind(row["place_kind"])
+        approved.add(kind)
+        if row.get("takes_trainees", True):
+            trains.add(kind)
+    if PlaceKind.SKIFTLEDER not in approved:
+        trains.discard(PlaceKind.SKJENKER)
+    return frozenset(approved), frozenset(trains)
+
+
 @dataclass(slots=True)
 class VolunteerAccess:
     """One Volunteer's visibility and placement checks share a request-local snapshot."""
@@ -114,11 +148,16 @@ class VolunteerAccess:
         cls, repo: ShiftsRepository, volunteer_id: int, today: date,
         shifts: list[Row], settings: list[Row],
     ) -> VolunteerAccess:
+        days = {oslo_day(s["starts_at"]) for s in shifts}
+        return await cls.for_days(repo, volunteer_id, today, days, settings)
+
+    @classmethod
+    async def for_days(
+        cls, repo: ShiftsRepository, volunteer_id: int, today: date,
+        days: set[date], settings: list[Row],
+    ) -> VolunteerAccess:
         tree = await repo.group_tree()
-        terms = {
-            semester_of(day): verv_semesters(day, today)
-            for day in {oslo_day(s["starts_at"]) for s in shifts}
-        }
+        terms = {semester_of(day): verv_semesters(day, today) for day in days}
         memberships = await repo.memberships({volunteer_id}, set().union(*terms.values()))
         trials = await repo.trials({volunteer_id})
         own, askable = {}, {}
@@ -287,47 +326,24 @@ class Facts:
         group above it, ending after the shift starts."""
         return trial_for(self.trials.get(volunteer_id, []), shift, self.tree)
 
+    def _applicable(self, volunteer_id: int, shift: Row) -> list[Row]:
+        chain = set(ancestors(shift["group_id"], self.tree))
+        return [
+            row for row in self.qualifications
+            if row["volunteer_id"] == volunteer_id and row["group_id"] in chain
+        ]
+
     def qualification(
         self, volunteer_id: int, shift: Row, place_kind: PlaceKind
     ) -> QualificationStatus | None:
-        """The best status for the place kind in the shift's group or a group above it. Someone
-        on trial counts as in training, except on skiftleder places."""
-        chain = set(ancestors(shift["group_id"], self.tree))
-        found = [
-            QualificationStatus(row["status"])
-            for row in self.qualifications
-            if row["volunteer_id"] == volunteer_id
-            and row["group_id"] in chain
-            and row["place_kind"] == place_kind.value
-        ]
-        if place_kind is not PlaceKind.SKIFTLEDER and self.trial(volunteer_id, shift):
-            found.append(QualificationStatus.IN_TRAINING)
-        return max(found, key=_STATUS_RANK.__getitem__, default=None)
+        return best_qualification(
+            self._applicable(volunteer_id, shift), place_kind, self.trial(volunteer_id, shift) is not None
+        )
 
     def approved_and_trains(
         self, volunteer_id: int, shift: Row
     ) -> tuple[frozenset[PlaceKind], frozenset[PlaceKind]]:
-        """The place kinds the volunteer is approved for in the shift's group or above, and those
-        of them they take training shifts for.
-
-        Only approved skiftledere train new skjenkere: the choice is kept on the skjenker
-        qualification, but counts only for someone who is also an approved skiftleder.
-        """
-        chain = set(ancestors(shift["group_id"], self.tree))
-        approved: set[PlaceKind] = set()
-        trains: set[PlaceKind] = set()
-        for row in self.qualifications:
-            if row["volunteer_id"] != volunteer_id or row["group_id"] not in chain:
-                continue
-            if row["status"] != QualificationStatus.APPROVED.value:
-                continue
-            kind = PlaceKind(row["place_kind"])
-            approved.add(kind)
-            if row.get("takes_trainees", True):
-                trains.add(kind)
-        if PlaceKind.SKIFTLEDER not in approved:
-            trains.discard(PlaceKind.SKJENKER)
-        return frozenset(approved), frozenset(trains)
+        return approved_and_trains(self._applicable(volunteer_id, shift))
 
     def missing_courses(self, volunteer_id: int, shift: Row) -> tuple[MissingCourse, ...]:
         semester = semester_of(oslo_day(shift["starts_at"]))

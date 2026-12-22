@@ -221,6 +221,16 @@ group or a group above it. Errors and warnings are codes with data, as in the
 volunteer API. Personal redirects `/skiftlista` to the website's page after
 login (`WEBSITE_BASE_URL`).
 
+The leader route `POST /api/v1/shifts/places/{place_id}/helpers` takes a full
+name in the JSON field `name`. A unique eligible match outside the Pool returns
+only `volunteer_id` and `name`. Confirmation uses the existing Placement write
+and rechecks the rules. The helper stays outside the Pool.
+
+In `app/api/v1/volunteer_shifts.py`, the mobile Placements read accepts
+`include_teammates=true` for same-Shift names and expiry times on published
+Placements. Clients using this option must honour early departures and discard
+stale names when access changes. The default response omits the roster.
+
 ## Booking request capture
 
 The website now calls `POST /api/v1/booking-requests` before forwarding room or

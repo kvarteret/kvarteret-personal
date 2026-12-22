@@ -1915,6 +1915,41 @@
         "title": "HealthResponse",
         "type": "object"
       },
+      "HelperOut": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "volunteer_id": {
+            "title": "Volunteer Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "volunteer_id",
+          "name"
+        ],
+        "title": "HelperOut",
+        "type": "object"
+      },
+      "HelperSearchIn": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "HelperSearchIn",
+        "type": "object"
+      },
       "InterestRead": {
         "additionalProperties": false,
         "properties": {
@@ -2796,6 +2831,43 @@
             "title": "Starts At",
             "type": "string"
           },
+          "teammate_ends_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "One deadline per teammate in roster order. Null means no earlier expiry.",
+            "title": "Teammate Ends At"
+          },
+          "teammates": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Teammates"
+          },
           "title": {
             "title": "Title",
             "type": "string"
@@ -3656,6 +3728,18 @@
       "TrainingPartnerOut": {
         "additionalProperties": false,
         "properties": {
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -5494,6 +5578,16 @@
         "description": "The volunteer's shifts in published weeks that have not ended.",
         "operationId": "listMyShiftPlacements",
         "parameters": [
+          {
+            "in": "query",
+            "name": "include_teammates",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Teammates",
+              "type": "boolean"
+            }
+          },
           {
             "in": "header",
             "name": "authorization",
@@ -9166,6 +9260,96 @@
           }
         },
         "summary": "Check",
+        "tags": [
+          "shifts"
+        ]
+      }
+    },
+    "/api/v1/shifts/places/{place_id}/helpers": {
+      "post": {
+        "description": "Find one outside-Pool Volunteer without putting the name in the URL.",
+        "operationId": "findShiftHelper",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "place_id",
+            "required": true,
+            "schema": {
+              "title": "Place Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HelperSearchIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/HelperOut"
+                  },
+                  "title": "Response Findshifthelper",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "No Personal session."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "Not permitted, or the group is not enabled."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "Not found, or not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "A rule refuses this; the code says which."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "A value is wrong; data.field says which."
+          }
+        },
+        "summary": "Find Helper",
         "tags": [
           "shifts"
         ]

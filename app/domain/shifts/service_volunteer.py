@@ -23,6 +23,8 @@ from app.domain.shifts.errors import (
 from app.domain.shifts.facts import (
     Facts,
     VolunteerAccess,
+    approved_and_trains,
+    best_qualification,
     full_name,
     oslo_day,
     semester_of,
@@ -157,7 +159,9 @@ class VolunteerMixin(ShiftsServiceBase):
             return "request"
         return None
 
-    async def list_placements(self, volunteer_id: int, actor: Actor) -> list[OwnPlacement]:
+    async def list_placements(
+        self, volunteer_id: int, actor: Actor, *, include_teammates: bool = False
+    ) -> list[OwnPlacement]:
         self._require_self(actor, volunteer_id)
         now = self._clock()
         rows = await self.repository.volunteer_placements(
@@ -172,7 +176,23 @@ class VolunteerMixin(ShiftsServiceBase):
             if (r["leaves_at"] or r["ends_at"]) > now
             and states.get(_week_of(r)) == WeekState.PUBLISHED
         ]
-        training = await self._own_training(volunteer_id, visible)
+        if not visible:
+            return []
+        teammates: dict[tuple[int, int], list[Row]] = {}
+        team = await self.repository.published_team(
+            volunteer_id, [r["id"] for r in visible], self._clock()
+        )
+        # Preserve the candidate order, but take the holder's attendance and times
+        # from the same published snapshot as the people they may contact.
+        holders: dict[tuple[int, int], Row] = {}
+        for member in team:
+            key = (member["own_id"], member["shift_id"])
+            if member["id"] == member["own_id"]:
+                holders[key] = member
+            elif not member["absent"] and member["volunteer_id"] != volunteer_id:
+                teammates.setdefault(key, []).append(member)
+        keys = ((r["id"], r["shift_id"]) for r in visible)
+        visible = [holders[key] for key in keys if key in holders]
         return [
             OwnPlacement(
                 placement_id=r["id"],
@@ -186,61 +206,53 @@ class VolunteerMixin(ShiftsServiceBase):
                 arrives_at=r["arrives_at"],
                 leaves_at=r["leaves_at"],
                 absent=r["absent"],
-                training=training.get(r["id"]),
+                training=self._own_training(r, roster, include_teammates),
+                teammates=tuple(full_name(member) for member in roster) if include_teammates else None,
+                teammate_ids=tuple(member["volunteer_id"] for member in roster) if include_teammates else (),
+                teammate_departures=tuple(
+                    (member["volunteer_id"], member["leaves_at"])
+                    for member in roster if include_teammates and member["leaves_at"] is not None
+                ),
             )
             for r in visible
+            for roster in [teammates.get((r["id"], r["shift_id"]), [])]
         ]
 
-    async def _own_training(self, volunteer_id: int, rows: list[Row]) -> dict[int, OwnTraining]:
-        """Per placement: whom the volunteer trains on the shift, or who trains them, by the rule
-        of the board's warnings (shift_warnings). Absent people neither train nor are trained."""
-        present = [r for r in rows if not r["absent"]]
-        if not present:
-            return {}
-        shift_rows = []
-        for shift_id in sorted({r["shift_id"] for r in present}):
-            shift = await self.repository.shift(shift_id)
-            if shift is not None:
-                shift_rows.append(shift)
-        facts = await Facts.load(self.repository, shift_rows, {volunteer_id}, today=self._today())
+    @staticmethod
+    def _own_training(
+        own: Row, roster: list[Row], include_teammates: bool
+    ) -> OwnTraining | None:
+        """Use the board's qualification rules for the people still on this Shift."""
+        if own["absent"]:
+            return None
+        own_end = own["leaves_at"] or own["ends_at"]
 
-        def name(vid: int) -> str:
-            return full_name(facts.volunteers.get(vid, {}))
+        def partner(member: Row) -> TrainingPartner:
+            departure = member["leaves_at"]
+            expiry = departure if include_teammates and departure and departure < own_end else None
+            return TrainingPartner(full_name(member), PlaceKind(member["place_kind"]), expiry)
 
-        result: dict[int, OwnTraining] = {}
-        for own in present:
-            shift = facts.shifts.get(own["shift_id"])
-            if shift is None:
-                continue
-            on_shift = []
-            for p in facts.placements:
-                place = facts.places.get(p["place_id"])
-                if p["absent"] or place is None or place["shift_id"] != shift["id"]:
-                    continue
-                kind = PlaceKind(place["place_kind"])
-                status = facts.qualification(p["volunteer_id"], shift, kind)
-                _, trains = facts.approved_and_trains(p["volunteer_id"], shift)
-                on_shift.append((p["volunteer_id"], kind, status, trains))
-            me = next((x for x in on_shift if x[0] == volunteer_id), None)
-            if me is None:
-                continue
-            others = [x for x in on_shift if x[0] != volunteer_id]
-            if me[2] is QualificationStatus.IN_TRAINING:
-                trainers = tuple(
-                    TrainingPartner(name(vid), kind)
-                    for vid, kind, _, trains in others
-                    if me[1] in trains
-                )
-                result[own["id"]] = OwnTraining(TrainingRole.TRAINEE, trainers)
-                continue
-            trainees = tuple(
-                TrainingPartner(name(vid), kind)
-                for vid, kind, status, _ in others
-                if status is QualificationStatus.IN_TRAINING and kind in me[3]
+        def in_training(member: Row) -> bool:
+            status = best_qualification(
+                member["qualifications"] or [], PlaceKind(member["place_kind"]), member["on_trial"]
             )
-            if trainees:
-                result[own["id"]] = OwnTraining(TrainingRole.TRAINER, trainees)
-        return result
+            return status is QualificationStatus.IN_TRAINING
+
+        kind = PlaceKind(own["place_kind"])
+        if in_training(own):
+            trainers = tuple(
+                partner(member) for member in roster
+                if kind in approved_and_trains(member["qualifications"] or [])[1]
+            )
+            return OwnTraining(TrainingRole.TRAINEE, trainers)
+
+        _, trains = approved_and_trains(own["qualifications"] or [])
+        trainees = tuple(
+            partner(member) for member in roster
+            if PlaceKind(member["place_kind"]) in trains
+            and in_training(member)
+        )
+        return OwnTraining(TrainingRole.TRAINER, trainees) if trainees else None
 
     async def list_wishes(self, volunteer_id: int, month: date, actor: Actor) -> list[WishItem]:
         self._require_self(actor, volunteer_id)
@@ -298,6 +310,13 @@ class VolunteerMixin(ShiftsServiceBase):
         placement, shift = await self._placement_and_shift(placement_id, lock=True)
         if not await self._leads(actor, shift["group_id"]):
             self._require_self(actor, placement["volunteer_id"])
+            facts = await self._facts(shift, placement["volunteer_id"])
+            if not facts.in_pool(placement["volunteer_id"], shift):
+                if placement["leaves_at"] and self._clock() >= placement["leaves_at"]:
+                    raise ShiftEndedError()
+                week_row = await self.repository.lock_week(*_week_of(shift))
+                if shift["cancelled"] or week_row["state"] != WeekState.PUBLISHED:
+                    raise NotPermittedError("The helper Placement is not published.")
         if self._clock() >= shift["ends_at"]:
             raise ShiftEndedError()
         if placement["absent"] and not absent:
@@ -490,9 +509,15 @@ class VolunteerMixin(ShiftsServiceBase):
         self, volunteer_id: int, weekday: int, answer: WishAnswer, actor: Actor
     ) -> None:
         self._require_self(actor, volunteer_id)
+        today = self._today()
+        access = await VolunteerAccess.for_days(
+            self.repository, volunteer_id, today, {today}, await self.repository.enabled_settings()
+        )
+        semester = semester_of(today)
+        if not access.askable[semester] and not await self.get_volunteer_access(volunteer_id, actor):
+            raise NotPermittedError("Weekday wishes require ordinary Volunteer access.")
         if not 0 <= weekday <= 6:
             raise InvalidInputError("weekday", "must be 0 (Monday) to 6 (Sunday)")
-        semester = semester_of(self._today())
         await self.repository.set_weekday_wish(
             volunteer_id, semester, weekday, WishAnswer(answer).value
         )

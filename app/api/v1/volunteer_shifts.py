@@ -160,6 +160,8 @@ class FreePlaceOut(_Out):
 class TrainingPartnerOut(_Out):
     name: str
     place_kind: PlaceKind
+    # Only on opt-in Mine reads when the partner leaves before the viewer.
+    expires_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class OwnTrainingOut(_Out):
@@ -183,6 +185,13 @@ class OwnPlacementOut(_Out):
     absent: bool
     # Set on a training shift.
     training: OwnTrainingOut | None = None
+    # TODO: remove opt-in once every supported build accepts additive fields.
+    teammates: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    teammate_ends_at: list[datetime | None] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="One deadline per teammate in roster order. Null means no earlier expiry.",
+    )
 
 
 class PlacementOut(_Out):
@@ -294,9 +303,14 @@ async def list_free_places(
     operation_id="listMyShiftPlacements",
     responses=_ERRORS,
 )
-async def list_placements(actor: Volunteer, service: Service) -> list[OwnPlacementOut]:
+async def list_placements(
+    actor: Volunteer, service: Service, include_teammates: bool = False
+) -> list[OwnPlacementOut]:
     """The volunteer's shifts in published weeks that have not ended."""
-    placements = await service.list_placements(_vid(actor), actor)
+    if include_teammates:
+        placements = await service.list_placements(_vid(actor), actor, include_teammates=True)
+    else:
+        placements = await service.list_placements(_vid(actor), actor)
     return [OwnPlacementOut.model_validate(p) for p in placements]
 
 
