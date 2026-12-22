@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import reset_request_session, set_request_session
-from app.domain.shifts.errors import NotFoundError, OverlappingShiftError, ShiftsError
+from app.domain.shifts.errors import NotFoundError, OverlappingShiftError, ShiftsError, WeekChangedError
 from app.domain.shifts.models import Actor, GroupSettings
 from app.domain.shifts.repository import ShiftsRepository
 from app.domain.shifts.tables import WishAnswer
@@ -180,7 +180,7 @@ async def _shift_ids(service) -> tuple[int, int]:
 
 
 @pytest.mark.parametrize("copy_first", [True, False])
-async def test_saving_wishes_and_copying_do_not_wait_for_each_other(
+async def test_saving_wishes_and_copying_serialize_without_partial_writes(
     e2e_engine, places, copy_first
 ) -> None:
     kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
@@ -194,14 +194,15 @@ async def test_saving_wishes_and_copying_do_not_wait_for_each_other(
         await service.set_wishes(KARI, answers, kari)
 
     first, second = (copy, save) if copy_first else (save, copy)
-    hold, done = asyncio.Event(), asyncio.Event()
-    one = asyncio.create_task(_in_own_transaction(e2e_engine, first, hold=hold, done=done))
-    await asyncio.wait_for(done.wait(), 10)
-    try:
-        await asyncio.wait_for(_in_own_transaction(e2e_engine, second), 5)
-    finally:
-        hold.set()
-        await asyncio.wait_for(one, 10)
+    ended = await _while_first_is_open(e2e_engine, first, second)
+    if copy_first:
+        # Copy bumped the target version while the batch waited. Retry as a whole.
+        assert isinstance(ended, WeekChangedError)
+        async with e2e_engine.connect() as conn:
+            assert await conn.scalar(text("SELECT count(*) FROM public.shift_wishes")) == 0
+        await _in_own_transaction(e2e_engine, save)
+    else:
+        assert ended is None
 
     async with e2e_engine.connect() as conn:
         saved = await conn.execute(text("SELECT shift_id, answer FROM public.shift_wishes"))

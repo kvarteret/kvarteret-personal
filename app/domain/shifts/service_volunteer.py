@@ -3,7 +3,7 @@ note."""
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from app.observability import get_logger
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus
@@ -13,13 +13,16 @@ from app.domain.shifts.errors import (
     NotPermittedError,
     OverlappingShiftError,
     PlaceTakenError,
+    ShiftCancelledError,
     ShiftEndedError,
     ShiftStartedError,
     ShiftsError,
+    WeekChangedError,
     WeekPublishedError,
 )
 from app.domain.shifts.facts import (
     Facts,
+    VolunteerAccess,
     full_name,
     oslo_day,
     semester_of,
@@ -59,7 +62,8 @@ class VolunteerMixin(ShiftsServiceBase):
         where they have a qualification, which they ask for. Each row says which (``action``)."""
         self._require_self(actor, volunteer_id)
         today = self._today()
-        enabled = {row["group_id"] for row in await self.repository.enabled_settings()}
+        settings = await self.repository.enabled_settings()
+        enabled = {row["group_id"] for row in settings}
         starts, _ = week_bounds(first)
         ends = week_bounds(last)[1] if last is not None else None
         now = self._clock()
@@ -79,23 +83,21 @@ class VolunteerMixin(ShiftsServiceBase):
             for s in shift_rows
             if (weeks.get(_week_of(s)) or {}).get("state") == WeekState.PUBLISHED
         ]
-        # Which bars are theirs depends on the verv that count on the shift's day, not today's.
-        own: dict[int, set[int]] = {}
-        askable: dict[int, set[int]] = {}
-        for s in shift_rows:
-            day = oslo_day(s["starts_at"])
-            if semester_of(day) not in own:
-                own[semester_of(day)] = await self._own_groups(volunteer_id, day)
-                askable[semester_of(day)] = await self._request_groups(volunteer_id, day)
+        if not shift_rows:
+            return []
+        access = await VolunteerAccess.load(self.repository, volunteer_id, today, shift_rows, settings)
         shift_rows = [
-            s for s in shift_rows if s["group_id"] in askable[semester_of(oslo_day(s["starts_at"]))]
+            s for s in shift_rows
+            if s["group_id"] in access.askable[semester_of(oslo_day(s["starts_at"]))]
         ]
-        facts = await Facts.load(self.repository, shift_rows, {volunteer_id}, today=today)
+        facts = await Facts.load(
+            self.repository, shift_rows, {volunteer_id}, today=today, access=access
+        )
         asked = await self._requests(shift_rows, weeks)
         draft_shifts: dict[int, bool] = {}
         free = []
         for shift in shift_rows:
-            other_bar = shift["group_id"] not in own[semester_of(oslo_day(shift["starts_at"]))]
+            other_bar = shift["group_id"] not in access.own[semester_of(oslo_day(shift["starts_at"]))]
             on_trial = bool(facts.trials.get(volunteer_id))
             may_ask = self._may_ask(facts, volunteer_id, shift) and (
                 not on_trial or facts.trial(volunteer_id, shift) is not None
@@ -104,14 +106,7 @@ class VolunteerMixin(ShiftsServiceBase):
                 continue
             requested = volunteer_id in asked.get(shift["id"], set())
             # One row per place kind on the shift, with the first free place to take.
-            by_kind: dict[PlaceKind, list[int]] = {}
-            for place_id, place in facts.places.items():
-                held = any(
-                    p["place_id"] == place_id and not p["absent"] for p in facts.placements
-                )
-                if place["shift_id"] == shift["id"] and not held:
-                    by_kind.setdefault(PlaceKind(place["place_kind"]), []).append(place_id)
-            for kind, place_ids in by_kind.items():
+            for kind, place_ids in self._free_by_kind(facts, shift).items():
                 check = check_placement(
                     facts.placement_facts(
                         place_id=place_ids[0], volunteer_id=volunteer_id, by_leader=False, now=now
@@ -137,12 +132,28 @@ class VolunteerMixin(ShiftsServiceBase):
         return free
 
     @staticmethod
-    def _free_place_action(refusals: list[ShiftsError], other_bar: bool, may_ask: bool) -> str | None:
+    def _free_by_kind(facts: Facts, shift: Row) -> dict[PlaceKind, list[int]]:
+        held = {p["place_id"] for p in facts.placements if not p["absent"]}
+        by_kind: dict[PlaceKind, list[int]] = {}
+        for place_id, place in facts.places.items():
+            if place["shift_id"] == shift["id"] and place_id not in held:
+                by_kind.setdefault(PlaceKind(place["place_kind"]), []).append(place_id)
+        return by_kind
+
+    @staticmethod
+    def _ask_refusal(refusals: list[ShiftsError]) -> ShiftsError | None:
+        # Leaders can confirm missing qualifications and courses, and place someone on trial.
+        return next(
+            (r for r in refusals if not isinstance(r, (*CONFIRMABLE, NotPermittedError))), None
+        )
+
+    @classmethod
+    def _free_place_action(cls, refusals: list[ShiftsError], other_bar: bool, may_ask: bool) -> str | None:
         if not refusals and not other_bar:
             return "take"
         # Asking is for what a leader decides: a qualification or course a leader may confirm,
         # someone on trial (placed by a leader), or another bar. Not for age or being busy.
-        if may_ask and all(isinstance(r, (*CONFIRMABLE, NotPermittedError)) for r in refusals):
+        if may_ask and cls._ask_refusal(refusals) is None:
             return "request"
         return None
 
@@ -341,6 +352,83 @@ class VolunteerMixin(ShiftsServiceBase):
 
     # Wishes and weeks
 
+    async def _require_ask(
+        self, facts: Facts, volunteer_id: int, shift: Row, now: datetime
+    ) -> None:
+        # An Ask is for the shift. Any free kind a leader can approve is enough.
+        refusal: ShiftsError | None = PlaceTakenError()
+        for ids in self._free_by_kind(facts, shift).values():
+            check = check_placement(
+                facts.placement_facts(
+                    place_id=ids[0], volunteer_id=volunteer_id, by_leader=False, now=now
+                )
+            )
+            refusal = self._ask_refusal(check.refusals)
+            if refusal is None:
+                return
+        await self._mark_unpublished([refusal])
+        raise refusal
+
+    async def _lock_wish_selection(
+        self, volunteer_id: int, answers: list[tuple[int, WishAnswer]]
+    ) -> tuple[dict[int, Row], set[int], set[int], VolunteerAccess]:
+        """Resolve visibility for the whole batch before reporting any individual refusal."""
+        ids = sorted({sid for sid, _ in answers})
+        keys = {}
+        for sid in ids:
+            shift = await self.repository.shift(sid)
+            if shift is not None:
+                keys[sid] = _week_of(shift)
+        before = await self.repository.weeks_of(set(keys.values()))
+
+        # Lock all Shifts by ID, then Weeks by key, before set_wish takes any Wish lock.
+        # Missing, moved and inaccessible Shifts must all give the same 404.
+        shifts = {}
+        for sid, key in keys.items():
+            shift = await self.repository.shift(sid, lock=True)
+            if shift is not None and _week_of(shift) == key:
+                shifts[sid] = shift
+        published = set()
+        changed = None
+        for key in sorted({keys[sid] for sid in shifts}):
+            week = await self.repository.lock_week(*key)
+            previous = before.get(key, {})
+            state = previous.get("state", WeekState.DRAFT)
+            if week["state"] != state or week["version"] != previous.get("version", 0):
+                if changed is None:
+                    changed = WeekChangedError(week["version"])
+            # A visiting volunteer must have access on both sides of a publication change.
+            if week["state"] == state == WeekState.PUBLISHED:
+                published.add(key)
+
+        published_ids = {sid for sid in shifts if keys[sid] in published}
+        withdrawing = [sid for sid, answer in answers if sid in published_ids and answer == WishAnswer.CANNOT]
+        wants = {
+            row["shift_id"] for row in await self.repository.wishes({volunteer_id}, withdrawing)
+            if row["answer"] == WishAnswer.WANT.value
+        }
+        # A saved want can be withdrawn after losing access. A second answer for
+        # the same Shift must still pass the ordinary access check.
+        withdrawals_only = wants - {sid for sid, answer in answers if answer != WishAnswer.CANNOT}
+        access = await VolunteerAccess.load(
+            self.repository, volunteer_id, self._today(), list(shifts.values()),
+            await self.repository.enabled_settings(),
+        )
+        for sid in ids:
+            if sid not in shifts:
+                raise NotFoundError("Shift", sid)
+            if sid in withdrawals_only:
+                continue
+            day = oslo_day(shifts[sid]["starts_at"])
+            groups = access.askable if sid in published_ids else access.own
+            if shifts[sid]["group_id"] not in groups[semester_of(day)]:
+                raise NotFoundError("Shift", sid)
+
+        # Never let a planning want turn into an Ask, or expose a hidden Week version.
+        if changed is not None:
+            raise changed
+        return shifts, published_ids, wants, access
+
     async def set_wishes(
         self, volunteer_id: int, answers: list[tuple[int, WishAnswer]], actor: Actor
     ) -> None:
@@ -348,35 +436,55 @@ class VolunteerMixin(ShiftsServiceBase):
         weeks: asking for a shift ("want", which a leader sees and decides on) or taking that
         back ("cannot"), in their own bars and other bars of their pool, where they have a
         qualification for a place on the shift. Someone on trial answers anything for shifts in
-        their trial, and asks only in their own bar."""
+        their trial, and asks only in their own bar. Anyone can withdraw an existing want
+        before the shift starts, even after losing access."""
         self._require_self(actor, volunteer_id)
+        shifts, published, wants, access = await self._lock_wish_selection(volunteer_id, answers)
         now = self._clock()
-        trials = await self.repository.trials({volunteer_id})
-        tree = await self._tree() if trials else {}
-        # By id, so two saves at the same moment never wait for each other.
+        trial_shifts = {
+            sid for sid in published if trial_for(access.trials, shifts[sid], access.tree) is not None
+        }
+        asking = [
+            shifts[sid] for sid, answer in answers
+            if sid in published and (WishAnswer(answer) is not WishAnswer.CANNOT or sid in trial_shifts)
+        ]
+        facts = None
+        if asking:
+            facts = await Facts.load(
+                self.repository, asking, {volunteer_id}, today=access.today, access=access
+            )
+        pending = []
+        # Validate the whole batch before writing, then write in stable lock order.
         for shift_id, answer in sorted(answers, key=lambda pair: pair[0]):
-            shift = await self.repository.shift(shift_id)
-            if shift is None:
-                raise NotFoundError("Shift", shift_id)
-            day = oslo_day(shift["starts_at"])
-            state = await self.repository.week_state(shift["group_id"], week_start(day))
-            if state == WeekState.PUBLISHED:
-                if shift["group_id"] not in await self._request_groups(volunteer_id, day):
-                    raise NotFoundError("Shift", shift_id)
-                in_trial = trial_for(trials, shift, tree) is not None
-                if trials and not in_trial:
+            shift = shifts[shift_id]
+            answer = WishAnswer(answer)
+            if shift_id not in published:
+                if shift["cancelled"] and answer is not WishAnswer.CANNOT:
+                    raise ShiftCancelledError()
+            elif answer is WishAnswer.CANNOT and shift_id in wants:
+                wants.remove(shift_id)
+            elif answer is WishAnswer.CANNOT and shift_id not in trial_shifts:
+                # Outside a Trial, cannot only withdraws a stored want after publication.
+                continue
+            else:
+                assert facts is not None
+                in_trial = shift_id in trial_shifts
+                if not in_trial and (facts.trials.get(volunteer_id) or answer is WishAnswer.CAN):
                     raise WeekPublishedError()
-                # Only asking (want) or taking it back (cannot); "can" is for draft weeks.
-                if not in_trial and WishAnswer(answer) is WishAnswer.CAN:
-                    raise WeekPublishedError()
-                facts = await Facts.load(self.repository, [shift], {volunteer_id}, today=self._today())
                 if not self._may_ask(facts, volunteer_id, shift):
                     raise NotPermittedError("No qualification for any place on the shift.")
-            elif shift["group_id"] not in await self._own_groups(volunteer_id, day):
-                raise NotFoundError("Shift", shift_id)
+                if shift["cancelled"]:
+                    raise ShiftCancelledError()
+                if answer is WishAnswer.WANT:
+                    await self._require_ask(facts, volunteer_id, shift, now)
+                    wants.add(shift_id)
+                else:
+                    wants.discard(shift_id)
             if now >= shift["starts_at"]:
                 raise ShiftStartedError()
-            await self.repository.set_wish(volunteer_id, shift_id, WishAnswer(answer).value)
+            pending.append((shift_id, answer))
+        for shift_id, answer in pending:
+            await self.repository.set_wish(volunteer_id, shift_id, answer.value)
 
     async def set_weekday_wish(
         self, volunteer_id: int, weekday: int, answer: WishAnswer, actor: Actor
