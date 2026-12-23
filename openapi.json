@@ -1,6 +1,24 @@
 {
   "components": {
     "schemas": {
+      "AbsenceApprovalIn": {
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "$ref": "#/components/schemas/ApprovalTargetIn"
+          },
+          "volunteer_id": {
+            "title": "Volunteer Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "volunteer_id",
+          "target"
+        ],
+        "title": "AbsenceApprovalIn",
+        "type": "object"
+      },
       "AbsenceIn": {
         "additionalProperties": false,
         "properties": {
@@ -86,6 +104,61 @@
         ],
         "title": "AnswerStatus",
         "type": "string"
+      },
+      "ApprovalTargetIn": {
+        "additionalProperties": false,
+        "properties": {
+          "ends_at": {
+            "format": "date-time",
+            "title": "Ends At",
+            "type": "string"
+          },
+          "group_id": {
+            "title": "Group Id",
+            "type": "integer"
+          },
+          "group_name": {
+            "title": "Group Name",
+            "type": "string"
+          },
+          "place_id": {
+            "title": "Place Id",
+            "type": "integer"
+          },
+          "place_kind": {
+            "$ref": "#/components/schemas/PlaceKind"
+          },
+          "position": {
+            "title": "Position",
+            "type": "integer"
+          },
+          "shift_id": {
+            "title": "Shift Id",
+            "type": "integer"
+          },
+          "starts_at": {
+            "format": "date-time",
+            "title": "Starts At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "group_id",
+          "group_name",
+          "shift_id",
+          "starts_at",
+          "ends_at",
+          "place_id",
+          "position",
+          "place_kind",
+          "version"
+        ],
+        "title": "ApprovalTargetIn",
+        "type": "object"
       },
       "Body_admin_account_create_admin_accounts_post": {
         "properties": {
@@ -2959,6 +3032,16 @@
       "PlaceIn": {
         "additionalProperties": false,
         "properties": {
+          "from_ask": {
+            "default": false,
+            "title": "From Ask",
+            "type": "boolean"
+          },
+          "from_suggestion": {
+            "default": false,
+            "title": "From Suggestion",
+            "type": "boolean"
+          },
           "override": {
             "default": false,
             "title": "Override",
@@ -3430,6 +3513,13 @@
             "title": "Places",
             "type": "array"
           },
+          "previous_wishes": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Previous Wishes",
+            "type": "array"
+          },
           "requested_by": {
             "items": {
               "type": "integer"
@@ -3476,7 +3566,8 @@
           "places",
           "wish_counts",
           "warnings",
-          "requested_by"
+          "requested_by",
+          "previous_wishes"
         ],
         "title": "ShiftViewOut",
         "type": "object"
@@ -7219,6 +7310,104 @@
           }
         },
         "summary": "Generate",
+        "tags": [
+          "shifts"
+        ]
+      }
+    },
+    "/api/v1/shifts/groups/{group_id}/places/{place_id}/absence-approval": {
+      "post": {
+        "operationId": "approveSimultaneousWork",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "title": "Group Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "place_id",
+            "required": true,
+            "schema": {
+              "title": "Place Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AbsenceApprovalIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Approvesimultaneouswork",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "No Personal session."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "Not permitted, or the group is not enabled."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "Not found, or not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "A rule refuses this; the code says which."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "A value is wrong; data.field says which."
+          }
+        },
+        "summary": "Approve Simultaneous Work",
         "tags": [
           "shifts"
         ]

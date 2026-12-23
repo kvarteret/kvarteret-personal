@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus
@@ -198,6 +198,9 @@ class Facts:
     trials: dict[int, list[Row]]
     # The day the facts were loaded on, for which verv count (see ``verv_semesters``).
     today: date | None = None
+    absences: list[Row] = field(default_factory=list)
+    # A present key with no value means unknown, absent or withdrawn history.
+    planning_wishes: dict[tuple[int, int], str | None] = field(default_factory=dict)
 
     @classmethod
     async def load(
@@ -258,9 +261,15 @@ class Facts:
         for row in await repo.completions(volunteer_ids, course_ids):
             completions[row["volunteer_id"]].append((row["course_id"], row["completed_semester"]))
 
+        wish_rows = await repo.wishes(volunteer_ids, shift_ids)
+        planning_wishes = {
+            (row["volunteer_id"], row["shift_id"]):
+                None if row["ask_withdrawn"] else row["planning_answer"]
+            for row in wish_rows if row.get("planning_captured")
+        }
         wishes = {
             (row["volunteer_id"], row["shift_id"]): row["answer"]
-            for row in await repo.wishes(volunteer_ids, shift_ids)
+            for row in wish_rows
             if not row.get("inherit")
         }
         weekday_wishes = {
@@ -300,9 +309,11 @@ class Facts:
             required=required,
             completions=completions,
             wishes=wishes,
+            planning_wishes=planning_wishes,
             weekday_wishes=weekday_wishes,
             weeks_off=weeks_off,
             nearby=nearby,
+            absences=await repo.absences(volunteer_ids, first, last) if shift_rows and volunteer_ids else [],
             trials=trials,
             today=today,
         )
@@ -362,9 +373,27 @@ class Facts:
             answer = self.weekday_wishes.get((volunteer_id, semester_of(day), day.weekday()))
         return WishAnswer(answer) if answer else None
 
+    def had_positive_wish(self, volunteer_id: int, shift: Row) -> bool:
+        key = (volunteer_id, shift["id"])
+        answer = self.planning_wishes.get(key, self.wish(volunteer_id, shift))
+        return answer in (WishAnswer.CAN, WishAnswer.WANT)
+
     def week_off(self, volunteer_id: int, shift: Row) -> bool:
         row = self.weeks_off.get((volunteer_id, week_start(oslo_day(shift["starts_at"]))))
         return bool(row and row["off"])
+
+    def simultaneous_absences(self, volunteer_id: int, shift: Row, span: TimeSpan) -> list[Row]:
+        return [
+            a for a in self.absences
+            if a["volunteer_id"] == volunteer_id and a["group_id"] != shift["group_id"]
+            and a["starts_at"] < span.ends_at and span.starts_at < a["ends_at"]
+        ]
+
+    def absent_from(self, volunteer_id: int, shift_id: int, ignore: Collection[int] = ()) -> bool:
+        return any(
+            a["volunteer_id"] == volunteer_id and a["shift_id"] == shift_id
+            and a["placement_id"] not in ignore for a in self.absences
+        )
 
     def placement_facts(
         self,
@@ -387,21 +416,26 @@ class Facts:
             for p in self.placements
             if p["place_id"] == place_id and p["id"] not in ignore
         )
-        on_shift_already = any(
+        on_shift_already = self.absent_from(volunteer_id, shift["id"], ignore) or any(
             p["volunteer_id"] == volunteer_id
             and p["shift_id"] == shift["id"]
             and p["place_id"] != place_id
             and p["id"] not in ignore
             for p in self.placements
         )
-        # A volunteer who reported absence still answers for that shift until someone takes
-        # their place, so it keeps blocking shifts at the same time that they pick themselves.
-        # A leader who places them elsewhere has decided.
+        # Same-workplace responsibility lasts until cover. Elsewhere only a specific
+        # approval clears the original interval, even after replacement.
+        simultaneous = [
+            a for a in self.simultaneous_absences(volunteer_id, shift, span)
+            if a["placement_id"] not in ignore
+        ]
+        approved = {a["placement_id"] for a in simultaneous if a["place_id"] == place_id}
+        pending = next((a for a in simultaneous if a["placement_id"] not in approved), None)
         other_spans = tuple(
             TimeSpan(p["shift_id"], p["arrives_at"] or p["starts_at"], p["leaves_at"] or p["ends_at"])
             for p in self.nearby
             if p["volunteer_id"] == volunteer_id
-            and (not by_leader or not p["absent"])
+            and (not p["absent"] or (not by_leader and p["group_id"] == shift["group_id"]))
             and p["shift_id"] != shift["id"]
             and p["id"] not in ignore
         )
@@ -423,6 +457,7 @@ class Facts:
             birth_date=volunteer.get("birth_date"),
             missing_courses=self.missing_courses(volunteer_id, shift),
             other_spans=other_spans,
+            absence_shift=pending["shift_id"] if pending else None,
             wish=self.wish(volunteer_id, shift),
             week_off=self.week_off(volunteer_id, shift),
             on_trial=self.trial(volunteer_id, shift) is not None,

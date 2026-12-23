@@ -21,6 +21,8 @@ from app.domain.qualifications.tables import volunteer_qualifications
 from app.domain.role_assignments.tables import role_assignments
 from app.domain.shifts.queries import PLACEMENT_FROM, ShiftsQueries
 from app.domain.shifts.tables import (
+    shift_absences,
+    shift_absence_approvals,
     shift_closed_periods,
     shift_group_settings,
     shift_placements,
@@ -29,11 +31,10 @@ from app.domain.shifts.tables import (
     shift_templates,
     shift_venues,
     shift_volunteer_weeks,
-    shift_weekday_wishes,
     shift_weeks,
-    shift_wishes,
     shifts,
 )
+from app.domain.shifts.wish_repository import WishRepository
 from app.domain.volunteer_applications.tables import volunteer_application_invites
 from app.domain.volunteers.tables import volunteer_records
 
@@ -65,7 +66,7 @@ _PLACEMENT_COLUMNS = (
 )
 
 
-class ShiftsRepository(ShiftsQueries):
+class ShiftsRepository(ShiftsQueries, WishRepository):
     # Groups and access
 
     async def group_tree(self) -> dict[int, tuple[int | None, str]]:
@@ -380,7 +381,7 @@ class ShiftsRepository(ShiftsQueries):
         arrives_at: datetime | None = None,
         leaves_at: datetime | None = None,
     ) -> int:
-        return await self.fetch_scalar(
+        placement_id = await self.fetch_scalar(
             insert(shift_placements)
             .values(
                 place_id=place_id,
@@ -392,7 +393,35 @@ class ShiftsRepository(ShiftsQueries):
             .returning(shift_placements.c.id)
         )
 
+        await self._bind_approval(placement_id, place_id, volunteer_id)
+        return placement_id
+
+    async def _bind_approval(self, placement_id: int, place_id: int, volunteer_id: int) -> None:
+        # Once used, the exception follows this Placement only and disappears on removal.
+        a = shift_absence_approvals
+        await self.execute(update(a).where(
+            a.c.place_id == place_id,
+            a.c.placement_id.is_(None),
+            a.c.absence_id.in_(select(shift_absences.c.placement_id).where(
+                shift_absences.c.volunteer_id == volunteer_id
+            )),
+        ).values(placement_id=placement_id))
+
+        await self._close_vacancy(place_id)
+
+    async def _close_vacancy(self, place_id: int) -> None:
+        # A new holder or a returning absent holder ends outstanding offers.
+        a = shift_absence_approvals
+        await self.execute(delete(a).where(a.c.place_id == place_id, a.c.placement_id.is_(None)))
+
     async def update_placement(self, placement_id: int, **values: Any) -> None:
+        if "place_id" in values:
+            a = shift_absence_approvals
+            await self.execute(delete(a).where(a.c.placement_id == placement_id))
+            volunteer_id = await self.fetch_scalar(select(shift_placements.c.volunteer_id).where(
+                shift_placements.c.id == placement_id
+            ))
+            await self._bind_approval(placement_id, values["place_id"], volunteer_id)
         await self.execute(
             update(shift_placements).where(shift_placements.c.id == placement_id).values(**values)
         )
@@ -547,96 +576,7 @@ class ShiftsRepository(ShiftsQueries):
             )
         )
 
-    # Wishes and volunteer weeks
-
-    async def wishes(self, volunteer_ids: set[int], shift_ids: list[int]) -> list[Row]:
-        if not volunteer_ids or not shift_ids:
-            return []
-        return await self.fetch_all_mappings(
-            select(shift_wishes).where(
-                shift_wishes.c.volunteer_id.in_(volunteer_ids),
-                shift_wishes.c.shift_id.in_(shift_ids),
-            )
-        )
-
-    async def requests(self, shifts_since: list[tuple[list[int], datetime]]) -> list[Row]:
-        """Who answered "want" for the shifts of each pair after its time: asking for the shift
-        once the week is published."""
-        if not shifts_since:
-            return []
-        w = shift_wishes
-        conditions = [
-            and_(w.c.shift_id.in_(shift_ids), w.c.updated_at >= since)
-            for shift_ids, since in shifts_since
-        ]
-        return await self.fetch_all_mappings(
-            select(w.c.shift_id, w.c.volunteer_id).where(w.c.answer == "want", or_(*conditions))
-        )
-
-    async def weekday_wishes(self, volunteer_ids: set[int], semesters: set[int]) -> list[Row]:
-        if not volunteer_ids:
-            return []
-        return await self.fetch_all_mappings(
-            select(shift_weekday_wishes).where(
-                shift_weekday_wishes.c.volunteer_id.in_(volunteer_ids),
-                shift_weekday_wishes.c.semester.in_(semesters),
-            )
-        )
-
-    async def lock_wishes(self, volunteer_id: int) -> None:
-        # Also covers missing rows and writes from older clients.
-        await self.execute(
-            select(func.pg_advisory_xact_lock(func.hashtextextended(f"wishes:{volunteer_id}", 0)))
-        )
-
-    async def lock_wish_shifts(self, ids: list[int]) -> list[Row]:
-        return await self.fetch_all_mappings(
-            select(shifts)
-            .where(shifts.c.id.in_(ids))
-            .order_by(shifts.c.id)
-            .with_for_update(key_share=True)
-        )
-
-    async def set_wish(self, volunteer_id: int, shift_id: int, answer: str) -> None:
-        await self.lock_wishes(volunteer_id)
-        await self.write_locked_wishes(volunteer_id, [(shift_id, answer, False)])
-
-    async def write_locked_wishes(
-        self, volunteer_id: int, answers: list[tuple[int, str | None, bool]]
-    ) -> None:
-        """Caller holds lock_wishes. Real time distinguishes Wishes from post-publication Asks."""
-        stmt = insert(shift_wishes).values([
-            {
-                "volunteer_id": volunteer_id,
-                "shift_id": sid,
-                "answer": answer,
-                "inherit": inherit,
-                "updated_at": func.clock_timestamp(),
-            }
-            for sid, answer, inherit in answers
-        ])
-        await self.execute(stmt.on_conflict_do_update(
-            index_elements=[shift_wishes.c.shift_id, shift_wishes.c.volunteer_id],
-            set_={
-                "answer": stmt.excluded.answer,
-                "inherit": stmt.excluded.inherit,
-                "updated_at": stmt.excluded.updated_at,
-            },
-        ))
-
-    async def set_weekday_wish(
-        self, volunteer_id: int, semester: int, weekday: int, answer: str
-    ) -> None:
-        await self.lock_wishes(volunteer_id)
-        t = shift_weekday_wishes
-        await self.execute(
-            insert(t)
-            .values(volunteer_id=volunteer_id, semester=semester, weekday=weekday, answer=answer)
-            .on_conflict_do_update(
-                index_elements=[t.c.volunteer_id, t.c.semester, t.c.weekday],
-                set_={"answer": answer, "updated_at": func.now()},
-            )
-        )
+    # Volunteer weeks
 
     async def volunteer_weeks(self, volunteer_ids: set[int], weeks: set[date]) -> list[Row]:
         if not volunteer_ids or not weeks:
@@ -762,3 +702,49 @@ class ShiftsRepository(ShiftsQueries):
             .returning(shift_closed_periods.c.id)
         )
         return removed is not None
+
+    async def record_absence(self, placement: Row, shift: Row, absent: bool) -> None:
+        if absent:
+            await self.session.execute(insert(shift_absences).values(
+                placement_id=placement["id"], volunteer_id=placement["volunteer_id"],
+                group_id=shift["group_id"], shift_id=shift["id"],
+                starts_at=placement["arrives_at"] or shift["starts_at"],
+                ends_at=placement["leaves_at"] or shift["ends_at"],
+            ).on_conflict_do_nothing())
+        else:
+            if placement["absent"]:
+                await self._close_vacancy(placement["place_id"])
+            await self.session.execute(delete(shift_absences).where(
+                shift_absences.c.placement_id == placement["id"]
+            ))
+
+    async def revise_absence(self, placement_id: int, shift: Row, starts: datetime, ends: datetime) -> None:
+        """Keep the last reported interval after cover. An exception for the old span cannot follow."""
+        a = shift_absences.c
+        changed = await self.fetch_scalar(
+            update(shift_absences).where(
+                a.placement_id == placement_id,
+                or_(a.shift_id != shift["id"], a.starts_at != starts, a.ends_at != ends),
+            ).values(
+                group_id=shift["group_id"], shift_id=shift["id"], starts_at=starts, ends_at=ends,
+            ).returning(a.placement_id)
+        )
+        if changed is not None:
+            await self.execute(delete(shift_absence_approvals).where(
+                shift_absence_approvals.c.absence_id == placement_id
+            ))
+
+    async def absences(self, ids: set[int], starts: datetime, ends: datetime) -> list[Row]:
+        a, approvals = shift_absences, shift_absence_approvals
+        return await self.fetch_all_mappings(
+            select(a, approvals.c.place_id).select_from(
+                a.join(shifts, shifts.c.id == a.c.shift_id)
+                .outerjoin(approvals, approvals.c.absence_id == a.c.placement_id)
+            ).where(a.c.volunteer_id.in_(ids), a.c.starts_at < ends,
+                    a.c.ends_at > starts, shifts.c.cancelled.is_(False))
+        )
+
+    async def approve_absence(self, absence_id: int, place_id: int, actor_id: UUID) -> None:
+        await self.session.execute(insert(shift_absence_approvals).values(
+            absence_id=absence_id, place_id=place_id, approved_by=actor_id,
+        ).on_conflict_do_nothing())

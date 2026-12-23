@@ -17,6 +17,7 @@ from app.domain.shifts.errors import (
     severity,
 )
 from app.domain.shifts.facts import (
+    whole_shift,
     Facts,
     ancestors,
     descendants,
@@ -99,6 +100,16 @@ class BoardMixin(ShiftsServiceBase):
                     warnings=[]
                     if shift["cancelled"]
                     else shift_warnings(shift["id"], holders) + self._coverage(facts, shift["id"]),
+                    previous_wishes=sorted(
+                        m.volunteer_id for m in pool
+                        if row.get("state") == WeekState.PUBLISHED
+                        and not m.week_off
+                        and facts.had_positive_wish(m.volunteer_id, shift)
+                        and m.volunteer_id not in asked.get(shift["id"], set())
+                        and not facts.absent_from(m.volunteer_id, shift["id"])
+                        and not any(p["volunteer_id"] == m.volunteer_id and p["shift_id"] == shift["id"]
+                                    for p in facts.placements)
+                    ),
                     requested_by=sorted(
                         asked.get(shift["id"], set())
                         - {
@@ -355,6 +366,8 @@ class BoardMixin(ShiftsServiceBase):
         await self._require_enabled(group_id)
         monday = week_start(week)
         shift_rows, members, facts = await self._load_week(group_id, monday)
+        state = await self.repository.week_row(group_id, monday) or {}
+        asked = await self._requests(shift_rows, {(group_id, monday): state})
         now = self._clock()
         open_shifts = {
             s["id"]: s for s in shift_rows if not s["cancelled"] and s["starts_at"] > now
@@ -389,11 +402,17 @@ class BoardMixin(ShiftsServiceBase):
             if not p["absent"] and week_starts <= p["starts_at"] < week_ends
         )
         def answer_for(volunteer_id: int, shift: Row) -> WishAnswer | None:
+            if state.get("state") == WeekState.PUBLISHED and volunteer_id not in asked.get(shift["id"], set()):
+                return None
             answer = None if facts.week_off(volunteer_id, shift) else facts.wish(volunteer_id, shift)
             return answer if answer in (WishAnswer.WANT, WishAnswer.CAN) else None
 
         def reported_absent(volunteer_id: int, shift: Row) -> bool:
             """They said they cannot come to this shift, or to one at the same time."""
+            if facts.absent_from(volunteer_id, shift["id"]) or facts.simultaneous_absences(
+                volunteer_id, shift, whole_shift(shift)
+            ):
+                return True
             return any(
                 p["volunteer_id"] == volunteer_id and p["absent"] and p["shift_id"] == shift["id"]
                 for p in facts.placements

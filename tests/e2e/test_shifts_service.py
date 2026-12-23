@@ -3,6 +3,7 @@ and Grøndahls. Friday shifts 20:00-03:00 with one skiftleder and two skjenker p
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, time
 from uuid import uuid4
 
@@ -14,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import reset_request_session, set_request_session
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
+    AbsenceApprovalRequiredError,
+    WishChangedError,
     AgeRequirementNotMetError,
     ShiftCancelledError,
     ShiftStartedError,
@@ -33,7 +36,7 @@ from app.domain.shifts.errors import (
     WeekNotPublishedError,
     WishedCannotWarning,
 )
-from app.domain.shifts.models import Actor, GroupSettings, Template
+from app.domain.shifts.models import Actor, ApprovalTarget, GroupSettings, Template
 from app.domain.shifts.repository import ShiftsRepository
 from app.domain.shifts.rules import OSLO
 from app.domain.shifts.service import ShiftsService
@@ -135,6 +138,18 @@ async def _places(service: ShiftsService) -> dict[str, int]:
     places = week.shifts[0].places
     return {"skiftleder": places[0].place_id, "skjenker1": places[1].place_id,
             "skjenker2": places[2].place_id, "shift": week.shifts[0].shift_id}
+
+
+async def _approval_target(service, place_id, group=GRONDAHLS):
+    week = await service.get_week(group, WEEK, ADMIN)
+    name = next(g.name for g in await service.list_manageable_groups(ADMIN) if g.group_id == group)
+    shift, place = next(
+        (s, p) for s in week.shifts for p in s.places if p.place_id == place_id
+    )
+    return ApprovalTarget(
+        group, name, shift.shift_id, shift.starts_at, shift.ends_at,
+        place_id, place.position, place.place_kind, week.version,
+    )
 
 
 def _service() -> ShiftsService:
@@ -822,6 +837,9 @@ async def test_absence_is_not_withdrawn_while_on_another_shift(session, publishe
     if published:
         await service.publish_week(GRONDAHLS, WEEK, ADMIN)
     placement_id = await _absent(service, (await _places(service))["skjenker1"], KARI)
+    await service.approve_simultaneous_work(
+        STJERNESALEN, await _approval_target(service, other.places[1].place_id), KARI, ADMIN
+    )
     moved = await service.place_volunteer(other.places[1].place_id, KARI, ADMIN)
     kari = Actor(uuid4(), volunteer_id=KARI)
 
@@ -1803,3 +1821,363 @@ async def test_one_access_snapshot_per_visiting_ask_batch(session, monkeypatch, 
     else:
         await service.set_wishes(OLA, [(shift, WishAnswer.WANT)], ola)
     assert sorted(reads) == ["membership", "trial"]
+
+
+async def _cover_case(session, *, kitchen=False, visiting=False):
+    service = _service()
+    await _setup_stjernesalen(service)
+    kind = PlaceKind.KOKK if kitchen else PlaceKind.SKJENKER
+    if kitchen:
+        await session.execute(text("""
+            INSERT INTO public.volunteer_qualifications (volunteer_id, group_id, place_kind, status)
+            VALUES (10, 3, 'kokk', 'approved')
+        """))
+        await session.execute(text("UPDATE public.groups SET slug='kjokken', name='Kjøkken' WHERE id=3"))
+    await service.save_group_settings(GroupSettings(GRONDAHLS, True, SKJENKE), ADMIN)
+    for title, start, end in [("Kveld", 22, 2), ("Tidlig", 12, 15)]:
+        await service.save_template(
+            Template(None, GRONDAHLS, 1, title, 4, time(start), time(end), True,
+                     [kind, kind, kind] if kitchen else [PlaceKind.SKIFTLEDER, kind, kind]), ADMIN,
+        )
+    await service.generate_shifts(GRONDAHLS, WEEK, FRIDAY, ADMIN)
+    if not visiting:
+        await session.execute(text("""
+            INSERT INTO public.role_assignments (volunteer_id,group_id,role_id,semester,contract_signed)
+            VALUES (10,3,2,20271,true)
+        """))
+    early, late = (await service.get_week(GRONDAHLS, WEEK, ADMIN)).shifts
+    original = (await _places(service))["skjenker1"]
+    actor = Actor(uuid4(), volunteer_id=KARI)
+    for group in (STJERNESALEN, GRONDAHLS):
+        await service.publish_week(group, WEEK, ADMIN)
+    return service, actor, original, early, late
+
+
+@pytest.mark.parametrize("approver", [STJERNESALEN, GRONDAHLS])
+@pytest.mark.parametrize("kitchen", [False, True])
+async def test_cover18_cross_workplace(session, approver, kitchen) -> None:
+    service, actor, original, early, late = await _cover_case(session, kitchen=kitchen)
+    target = late.places[0 if kitchen else 1].place_id
+    await service.set_wishes(KARI, [(late.shift_id, WishAnswer.WANT)], actor)
+    await _absent(service, original, KARI)
+
+    async def action():
+        return next(r.action for r in await service.list_free_places(KARI, WEEK, FRIDAY, actor)
+                    if r.place_id == target)
+
+    for covered in (False, True):
+        if covered:
+            await service.place_volunteer(original, OLA, ADMIN)
+        assert await action() is None
+        assert not any(s.volunteer_id == KARI for s in await service.suggest_placements(GRONDAHLS, WEEK, ADMIN))
+        with pytest.raises(OverlappingShiftError):
+            await service.place_volunteer(target, KARI, actor)
+        with pytest.raises(AbsenceApprovalRequiredError) as refused:
+            await service.place_volunteer(target, KARI, ADMIN, override=True)
+        assert vars(refused.value) == {}
+        assert (await service.check_placement(original, KARI, actor)).refusals
+    assert not (await service.check_placement(early.places[1].place_id, KARI, actor)).refusals
+    with pytest.raises(NotPermittedError):
+        await service.approve_simultaneous_work(approver, await _approval_target(service, target), KARI, actor)
+    planner = await _leader_of(session, approver)
+    await service.approve_simultaneous_work(approver, await _approval_target(service, target), KARI, planner)
+    assert await action() == "take"
+    if approver == STJERNESALEN:
+        with pytest.raises(NotPermittedError):
+            await service.place_volunteer(target, KARI, planner)
+    await session.execute(text("UPDATE public.volunteer_records SET birth_date='2010-01-01' WHERE id=10"))
+    await session.execute(text("UPDATE public.shift_venues SET min_age=20 WHERE id=1"))
+    with pytest.raises(AgeRequirementNotMetError):
+        await service.place_volunteer(target, KARI, ADMIN, override=True)
+    await session.execute(text("UPDATE public.shift_venues SET min_age=NULL WHERE id=1"))
+    await session.execute(text("UPDATE public.volunteer_records SET birth_date='2000-01-01' WHERE id=10"))
+    assert not any(s.volunteer_id == KARI for s in await service.suggest_placements(GRONDAHLS, WEEK, ADMIN))
+    with pytest.raises(OverlappingShiftError):
+        await service.place_volunteer(late.places[2].place_id, KARI, actor)
+    await service.place_volunteer(target, KARI, actor)
+    result = (await service.get_week(GRONDAHLS, WEEK, ADMIN)).shifts[1]
+    await service.remove_placement(result.places[0 if kitchen else 1].placements[0].placement_id, ADMIN)
+    assert await action() is None
+
+
+async def test_cover18_ask_supersedes_history_only_for_this_shift(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    actor = Actor(uuid4(), volunteer_id=KARI)
+    sid = (await _places(service))["shift"]
+    await service.set_wishes(KARI, [(sid, WishAnswer.CAN)], actor)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+
+    async def board():
+        return (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0]
+
+    assert (await board()).previous_wishes == [KARI]
+    assert not await service.suggest_placements(STJERNESALEN, WEEK, ADMIN)
+    for answer in (WishAnswer.WANT, WishAnswer.CANNOT, WishAnswer.WANT):
+        await service.set_wishes(KARI, [(sid, answer)], actor)
+        shift = await board()
+        assert not shift.previous_wishes
+        assert shift.requested_by == ([KARI] if answer == WishAnswer.WANT else [])
+        if answer == WishAnswer.CANNOT:
+            assert not await service.suggest_placements(STJERNESALEN, WEEK, ADMIN)
+            with pytest.raises(WishChangedError):
+                await service.place_volunteer(shift.places[1].place_id, KARI, ADMIN, from_suggestion=True)
+            assert await session.scalar(text(
+                "SELECT planning_answer FROM public.shift_wishes WHERE volunteer_id=10 AND shift_id=:sid"
+            ), {"sid": sid}) == "can"
+
+
+@pytest.mark.parametrize("mode", ["extend", "shorten", "move", "boundary", "cancel"])
+async def test_cover18_final_interval_survives_cover(session, mode):
+    service, actor, original, _, late = await _cover_case(session)
+    target = late.places[1].place_id
+    pid = (await service.place_volunteer(original, KARI, ADMIN)).placement.placement_id
+    if mode in ("extend", "move", "boundary"):
+        await service.set_placement_times(pid, None, at(15, 22), ADMIN)
+    await service.report_absence(pid, actor)
+    if mode == "extend":
+        await service.set_placement_times(pid, None, None, ADMIN)
+    if mode == "shorten":
+        await service.set_placement_times(pid, None, at(15, 22), ADMIN)
+    if mode == "move":
+        original = (await _places(service))["skjenker2"]
+        await service.move_placement(pid, original, ADMIN)
+    if mode == "cancel":
+        await service.cancel_shift((await _places(service))["shift"], ADMIN)
+    for covered in (False, True):
+        if covered and mode != "cancel":
+            await service.place_volunteer(original, OLA, ADMIN)
+        rows = await service.list_free_places(KARI, WEEK, FRIDAY, actor)
+        action = next(r.action for r in rows if r.place_id == target)
+        if mode in ("extend", "move"):
+            assert action is None
+            with pytest.raises(OverlappingShiftError):
+                await service.place_volunteer(target, KARI, actor)
+        else:
+            assert action == "take"
+            if covered:
+                await service.place_volunteer(target, KARI, actor)
+
+
+async def test_cover18_visiting_ask_uses_approved_second_place(session):
+    service, actor, original, _, late = await _cover_case(session, visiting=True)
+    await _absent(service, original, KARI)
+    await service.place_volunteer(original, OLA, ADMIN)
+    first, second = late.places[1:]
+    target = await _approval_target(service, second.place_id)
+    await service.approve_simultaneous_work(STJERNESALEN, target, KARI, ADMIN)
+    rows = await service.list_free_places(KARI, WEEK, FRIDAY, actor)
+    assert any(r.place_id == second.place_id and r.action == "request" for r in rows)
+    await service.set_wishes(KARI, [(late.shift_id, WishAnswer.WANT)], actor)
+    assert (await service.get_week(GRONDAHLS, WEEK, ADMIN)).shifts[1].requested_by == [KARI]
+    with pytest.raises(AbsenceApprovalRequiredError):
+        await service.place_volunteer(first.place_id, KARI, ADMIN, override=True)
+
+
+@pytest.mark.parametrize("prior", [None, WishAnswer.CAN, WishAnswer.WANT])
+async def test_cover18_planning_history_survives_repeated_asks(session, prior):
+    service = _service()
+    await _setup_stjernesalen(service)
+    actor = Actor(uuid4(), volunteer_id=KARI)
+    sid = (await _places(service))["shift"]
+    if prior:
+        await service.set_wishes(KARI, [(sid, prior)], actor)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    for answer in (WishAnswer.WANT, WishAnswer.CANNOT) * 2:
+        await service.set_wishes(KARI, [(sid, answer)], actor)
+        assert await session.scalar(text(
+            "SELECT planning_answer FROM public.shift_wishes WHERE volunteer_id=10 AND shift_id=:sid"
+        ), {"sid": sid}) == prior
+        assert not (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0].previous_wishes
+
+
+async def test_cover18_wrong_occupied_or_stale_target_never_grants_approval(session):
+    service, actor, original, _, late = await _cover_case(session)
+    await _absent(service, original, KARI)
+    await service.place_volunteer(original, OLA, ADMIN)
+    planner = await _leader_of(session, STJERNESALEN)
+    first, second = late.places[1:]
+    intended = await _approval_target(service, first.place_id)
+    for changed in (
+        replace(intended, place_id=second.place_id),
+        replace(intended, group_name="Kjøkken"),
+        replace(intended, starts_at=at(15, 21)),
+    ):
+        with pytest.raises(NotPermittedError):
+            await service.approve_simultaneous_work(STJERNESALEN, changed, KARI, planner)
+    holder = await service.place_volunteer(second.place_id, EVEN, ADMIN, override=True)
+    occupied = await _approval_target(service, second.place_id)
+    with pytest.raises(NotPermittedError):
+        await service.approve_simultaneous_work(STJERNESALEN, occupied, KARI, planner)
+    await service.remove_placement(holder.placement.placement_id, ADMIN)
+    for stale in (intended, occupied):
+        with pytest.raises(NotPermittedError):
+            await service.approve_simultaneous_work(STJERNESALEN, stale, KARI, planner)
+        with pytest.raises(OverlappingShiftError):
+            await service.place_volunteer(stale.place_id, KARI, actor)
+    # Even a correct grant expires when someone else fills that vacancy.
+    fresh = await _approval_target(service, first.place_id)
+    await service.approve_simultaneous_work(STJERNESALEN, fresh, KARI, planner)
+    holder = await service.place_volunteer(first.place_id, EVEN, ADMIN, override=True)
+    await service.remove_placement(holder.placement.placement_id, ADMIN)
+    with pytest.raises(OverlappingShiftError):
+        await service.place_volunteer(first.place_id, KARI, actor)
+
+
+@pytest.mark.parametrize("to_evening", [True, False])
+async def test_cover18_move_changes_workplace_and_time(session, to_evening):
+    service, actor, original, early, late = await _cover_case(session)
+    # Move an absent Stjernesalen Placement to Grøndahls, then cover it there.
+    # The old Stjernesalen Shift should now be evaluated against the new interval.
+    pid = await _absent(service, original, KARI)
+    destination = (late if to_evening else early).places[1].place_id
+    await service.move_placement(pid, destination, ADMIN)
+    await service.place_volunteer(destination, OLA, ADMIN)
+    rows = await service.list_free_places(KARI, WEEK, FRIDAY, actor)
+    row = next(r for r in rows if r.place_id == original)
+    if to_evening:
+        assert row.action is None
+        assert any(isinstance(r, OverlappingShiftError) for r in row.refusals)
+        with pytest.raises(OverlappingShiftError):
+            await service.place_volunteer(original, KARI, actor)
+    else:
+        assert row.action == "take"
+        await service.place_volunteer(original, KARI, actor)
+
+
+async def test_cover18_approval_does_not_follow_a_revised_interval(session):
+    service, actor, original, _, late = await _cover_case(session)
+    pid = await _absent(service, original, KARI)
+    target = await _approval_target(service, late.places[1].place_id)
+    await service.approve_simultaneous_work(STJERNESALEN, target, KARI, ADMIN)
+    await service.set_placement_times(pid, at(15, 21), None, ADMIN)
+    await service.place_volunteer(original, OLA, ADMIN)
+    with pytest.raises(OverlappingShiftError):
+        await service.place_volunteer(target.place_id, KARI, actor)
+
+
+async def test_cover18_returning_holder_closes_the_approved_vacancy(session):
+    service, actor, original, _, late = await _cover_case(session)
+    await _absent(service, original, KARI)
+    await service.place_volunteer(original, OLA, ADMIN)
+    place_id = late.places[1].place_id
+    holder = await service.place_volunteer(place_id, EVEN, ADMIN, override=True)
+    pid = holder.placement.placement_id
+    await service.report_absence(pid, ADMIN)
+    target = await _approval_target(service, place_id)
+    await service.approve_simultaneous_work(STJERNESALEN, target, KARI, ADMIN)
+    await service.withdraw_absence(pid, ADMIN)
+    await service.remove_placement(pid, ADMIN)
+    with pytest.raises(OverlappingShiftError):
+        await service.place_volunteer(place_id, KARI, actor)
+
+
+@pytest.mark.parametrize("prior", [None, WishAnswer.CANNOT, WishAnswer.CAN, WishAnswer.WANT])
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_cover18_self_take_never_creates_or_revives_a_planning_wish(session, prior, withdraw):
+    service = _service()
+    await _setup_stjernesalen(service)
+    actor = Actor(uuid4(), volunteer_id=KARI)
+    places = await _places(service)
+    sid = places["shift"]
+    if prior is not None:
+        await service.set_wishes(KARI, [(sid, prior)], actor)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    if withdraw:
+        await service.set_wishes(KARI, [(sid, WishAnswer.WANT)], actor)
+        await service.set_wishes(KARI, [(sid, WishAnswer.CANNOT)], actor)
+
+    for _ in range(2):
+        result = await service.place_volunteer(places["skjenker1"], KARI, actor)
+        assert not (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0].previous_wishes
+        await service.remove_placement(result.placement.placement_id, ADMIN)
+        shift = (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0]
+        visible = not withdraw and prior in (WishAnswer.CAN, WishAnswer.WANT)
+        assert shift.previous_wishes == ([KARI] if visible else [])
+        assert not shift.requested_by
+        assert not await service.suggest_placements(STJERNESALEN, WEEK, ADMIN)
+        assert await session.scalar(text("""
+            SELECT CASE WHEN planning_captured THEN planning_answer ELSE answer END
+            FROM public.shift_wishes WHERE shift_id=:sid AND volunteer_id=10
+        """), {"sid": sid}) == prior
+
+
+async def test_cover18_inherited_planning_wish_survives_self_take(session):
+    service = _service()
+    await _setup_stjernesalen(service)
+    actor = Actor(uuid4(), volunteer_id=KARI)
+    places = await _places(service)
+    await service.set_weekday_wish(KARI, FRIDAY.weekday(), WishAnswer.CAN, actor)
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    result = await service.place_volunteer(places["skjenker1"], KARI, actor)
+    await service.remove_placement(result.placement.placement_id, ADMIN)
+    assert (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0].previous_wishes == [KARI]
+
+
+async def test_cover18_upgrade_distinguishes_legacy_actions_from_planning(session):
+    import runpy
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    service = _service()
+    await _setup_stjernesalen(service)
+    places = await _places(service)
+    sid = places["shift"]
+    await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+    migration = runpy.run_path(str(
+        Path(__file__).resolve().parents[2] / "migrations/versions/20261222_1818_shift_absences.py"
+    ))
+
+    def migrate(connection, direction):
+        with Operations.context(MigrationContext.configure(connection)):
+            migration[direction]()
+
+    # Insert real legacy rows while the history columns do not exist. At the
+    # publication boundary a WANT already counts as an Ask.
+    connection = await session.connection()
+    await connection.run_sync(migrate, "downgrade")
+    await session.execute(text("""
+        INSERT INTO public.shift_wishes (volunteer_id, shift_id, answer, updated_at)
+        SELECT v.id, :sid, v.answer, w.published_at + v.delta * interval '1 second'
+        FROM public.shift_weeks w
+        CROSS JOIN (VALUES (10, 'want', 0), (11, 'can', 1),
+                           (12, 'can', -1), (13, 'want', -1)) v(id, answer, delta)
+        WHERE w.group_id=2 AND w.week_start=:monday
+    """), {"sid": sid, "monday": WEEK})
+    await connection.run_sync(migrate, "upgrade")
+    shift = (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0]
+    assert shift.requested_by == [KARI]
+    assert shift.previous_wishes == [EVEN, SARA]
+    actor = Actor(uuid4(), volunteer_id=KARI)
+    await service.set_wishes(KARI, [(sid, WishAnswer.CANNOT)], actor)
+    rows = (await session.execute(text("""
+        SELECT volunteer_id, planning_captured, planning_answer
+        FROM public.shift_wishes WHERE shift_id=:sid ORDER BY volunteer_id
+    """), {"sid": sid})).all()
+    assert rows == [(KARI, True, None), (OLA, True, None), (EVEN, False, None), (SARA, False, None)]
+    shift = (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0]
+    assert not shift.requested_by
+    assert shift.previous_wishes == [EVEN, SARA]
+
+
+async def test_cover18_ask_choice_needs_a_current_ask_and_separate_absence_approval(session):
+    service, actor, original, _, late = await _cover_case(session)
+    place = late.places[1].place_id
+    planner = await _leader_of(session, GRONDAHLS)
+    with pytest.raises(WishChangedError):
+        await service.place_volunteer(place, KARI, planner, from_ask=True)
+    await service.set_wishes(KARI, [(late.shift_id, WishAnswer.WANT)], actor)
+    await _absent(service, original, KARI)
+    await service.place_volunteer(original, OLA, ADMIN)
+    with pytest.raises(AbsenceApprovalRequiredError):
+        await service.place_volunteer(place, KARI, planner, from_ask=True)
+    target = await _approval_target(service, place)
+    await service.approve_simultaneous_work(GRONDAHLS, target, KARI, planner)
+    await service.set_wishes(KARI, [(late.shift_id, WishAnswer.CANNOT)], actor)
+    with pytest.raises(WishChangedError):
+        await service.place_volunteer(place, KARI, planner, from_ask=True)
+    await service.set_wishes(KARI, [(late.shift_id, WishAnswer.WANT)], actor)
+    placed = await service.place_volunteer(place, KARI, planner, from_ask=True)
+    assert placed.placement.volunteer_id == KARI
