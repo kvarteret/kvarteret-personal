@@ -44,6 +44,7 @@ _SHIFT_COLUMNS = (
     shifts.c.id,
     shifts.c.group_id,
     shifts.c.template_id,
+    shifts.c.shift_number,
     shifts.c.title,
     shifts.c.starts_at,
     shifts.c.ends_at,
@@ -473,6 +474,7 @@ class ShiftsRepository(ShiftsQueries, WishRepository):
         *,
         group_id: int,
         template_id: int,
+        shift_number: int,
         venue_id: int,
         title: str,
         starts_at: datetime,
@@ -485,6 +487,7 @@ class ShiftsRepository(ShiftsQueries, WishRepository):
             .values(
                 group_id=group_id,
                 template_id=template_id,
+                shift_number=shift_number,
                 venue_id=venue_id,
                 title=title,
                 starts_at=starts_at,
@@ -646,6 +649,15 @@ class ShiftsRepository(ShiftsQueries, WishRepository):
     async def venue_exists(self, venue_id: int) -> bool:
         stmt = select(shift_venues.c.id).where(shift_venues.c.id == venue_id)
         return await self.fetch_scalar(stmt) is not None
+
+    async def lock_schedule(self, group_id: int) -> None:
+        await self.fetch_scalar(select(groups.c.id).where(groups.c.id == group_id).with_for_update())
+
+    async def set_number(self, template_id: int, number: int | None) -> None:
+        await self.execute(
+            update(shift_templates).where(shift_templates.c.id == template_id)
+            .values(number_override=number)
+        )
 
     async def templates(self, group_id: int, *, active_only: bool = False) -> list[Row]:
         stmt = select(shift_templates).where(shift_templates.c.group_id == group_id)

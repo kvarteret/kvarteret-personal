@@ -2243,3 +2243,80 @@ async def test_only_current_planners_of_the_shift_bar_read_absence_reasons(sessi
     replacement = await holder(personnel)
     assert replacement.volunteer_id == KARI
     assert not replacement.absent and replacement.absence_message is None
+
+
+async def test_numbering_snapshots_the_full_schedule_not_the_remaining_shifts(session) -> None:
+    service = _service()
+    bar = STJERNESALEN
+    await service.save_group_settings(GroupSettings(bar, True, SKJENKE), ADMIN)
+
+    async def add(day, start):
+        return await service.save_template(
+            Template(None, bar, 1, "Same", day, time(start), time(23), True,
+                     [PlaceKind.SKIFTLEDER, PlaceKind.SKJENKER, PlaceKind.SKJENKER]),
+            ADMIN,
+        )
+
+    evening = await add(0, 17)
+    morning = await add(0, 11)
+    wed = await add(2, 16)
+    assert [t.shift_number for t in await service.list_templates(bar, ADMIN)] == [1, 2, 1]
+    await service.number_template(bar, wed.template_id, 2, None, wed.weekday, ADMIN)
+    await service.number_template(bar, evening.template_id, 2, None, evening.weekday, ADMIN)
+    with pytest.raises(InvalidInputError):
+        await service.number_template(bar, morning.template_id, 2, None, morning.weekday, ADMIN)
+    with pytest.raises(InvalidInputError):
+        await service.number_template(bar, wed.template_id, 3, None, wed.weekday, ADMIN)
+    with pytest.raises(NotFoundError):
+        await service.number_template(GRONDAHLS, wed.template_id, 3, None, wed.weekday, ADMIN)
+    kari = Actor(auth_user_id=uuid4(), volunteer_id=KARI)
+    with pytest.raises(NotPermittedError):
+        await service.number_template(bar, wed.template_id, 3, 2, wed.weekday, kari)
+    await service.generate_shifts(bar, WEEK, FRIDAY, ADMIN)
+    await service.number_template(bar, wed.template_id, None, 2, wed.weekday, ADMIN)
+    await session.execute(text(
+        "UPDATE public.shifts SET cancelled = true WHERE template_id = :id"
+    ), {"id": morning.template_id})
+    wishes = await service.list_wishes(KARI, WEEK, kari)
+    assert [(w.starts_at.day, w.shift_number) for w in wishes] == [(11, 2), (13, 2)]
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_overlapping_generation_respects_existing_numbers(session, cancelled) -> None:
+    service = _service()
+    bar = STJERNESALEN
+    await service.save_group_settings(GroupSettings(bar, True, SKJENKE), ADMIN)
+    evening = await service.save_template(
+        Template(None, bar, 1, "Evening", 0, time(17), time(23), True,
+                 [PlaceKind.SKIFTLEDER, PlaceKind.SKJENKER, PlaceKind.SKJENKER]), ADMIN,
+    )
+    await service.generate_shifts(bar, NEXT_WEEK, NEXT_WEEK, ADMIN)
+    await session.execute(text(
+        "UPDATE public.shifts SET cancelled = :flag WHERE template_id = :id"
+    ), {"flag": cancelled, "id": evening.template_id})
+    morning = await service.save_template(
+        replace(evening, template_id=None, start_time=time(9), title="Morning"), ADMIN,
+    )
+    for preview in (True, False):
+        with pytest.raises(InvalidInputError) as conflict:
+            await service.generate_shifts(bar, WEEK, NEXT_WEEK, ADMIN, dry_run=preview)
+        assert conflict.value.field == "shift_number"
+        snapshots = await session.execute(text(
+            "SELECT shift_number, cancelled FROM public.shifts WHERE group_id = :bar"
+        ), {"bar": bar})
+        assert snapshots.all() == [(1, cancelled)]
+
+    # An explicit reservation can resolve an automatic reorder on the same weekday.
+    await service.number_template(bar, evening.template_id, 1, None, evening.weekday, ADMIN)
+    preview = await service.generate_shifts(bar, WEEK, NEXT_WEEK, ADMIN, dry_run=True)
+    generated = await service.generate_shifts(bar, WEEK, NEXT_WEEK, ADMIN)
+    assert generated == preview
+    assert generated.skipped == [(evening.template_id, NEXT_WEEK)]
+    assert len(generated.created) == 3
+    await service.save_template(replace(morning, weekday=2), ADMIN)
+    with pytest.raises(InvalidInputError) as stale:
+        await service.number_template(bar, morning.template_id, 2, None, morning.weekday, ADMIN)
+    assert stale.value.field == "expected"
+    moved = next(t for t in await service.list_templates(bar, ADMIN)
+                 if t.template_id == morning.template_id)
+    assert moved.weekday == 2 and moved.number_override is None
