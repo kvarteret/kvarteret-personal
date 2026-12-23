@@ -18,7 +18,7 @@ from app.shared.course_requirements import requirement_source
 from app.domain.courses.tables import course_equivalences, course_completions, courses, group_course_requirements
 from app.domain.groups.tables import groups
 from app.domain.qualifications.tables import volunteer_qualifications
-from app.domain.role_assignments.tables import role_assignments
+from app.domain.role_assignments.tables import assignment_roles, role_assignments
 from app.domain.shifts.queries import PLACEMENT_FROM, ShiftsQueries
 from app.domain.shifts.tables import (
     shift_absences,
@@ -74,6 +74,24 @@ class ShiftsRepository(ShiftsQueries, WishRepository):
             select(groups.c.id, groups.c.parent_group_id, groups.c.name)
         )
         return {row["id"]: (row["parent_group_id"], row["name"]) for row in rows}
+
+    async def holds_current_role(
+        self, auth_user_id: UUID, group_id: int, semester: int, role_ids: set[int]
+    ) -> bool:
+        stmt = (
+            select(role_assignments.c.id)
+            .join(assignment_roles, assignment_roles.c.id == role_assignments.c.role_id)
+            .join(user_accounts, user_accounts.c.volunteer_id == role_assignments.c.volunteer_id)
+            .where(
+                user_accounts.c.auth_user_id == auth_user_id,
+                role_assignments.c.group_id == group_id,
+                assignment_roles.c.group_id == group_id,
+                assignment_roles.c.archived.is_(False),
+                role_assignments.c.semester == semester,
+                role_assignments.c.role_id.in_(role_ids),
+            )
+        )
+        return bool(await self.fetch_scalar(select(stmt.exists())))
 
     async def managed_group_ids(self, auth_user_id: UUID) -> set[int]:
         stmt = select(group_admin_memberships.c.group_id).where(

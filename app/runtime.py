@@ -249,7 +249,9 @@ def build_application_container(
         role_assignments_service=role_assignments_service,
         groups_service=GroupsService(),
         courses_service=CoursesService(repository=CoursesRepository()),
-        shifts_service=ShiftsService(ShiftsRepository()),
+        shifts_service=ShiftsService(
+            ShiftsRepository(), absence_planner_roles=resolved_settings.absence_planner_roles
+        ),
         qualifications_service=QualificationsService(QualificationsRepository()),
         volunteer_search_service=VolunteerSearchService(VolunteerSearchRepository()),
         admin_accounts_service=AdminAccountsService(
