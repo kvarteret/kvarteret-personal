@@ -30,7 +30,7 @@ def _error_classes() -> list[type[ShiftsError]]:
 
 def test_every_error_has_its_own_snake_case_code() -> None:
     codes = [code_of(cls) for cls in _error_classes()]
-    assert len(codes) == 21
+    assert len(codes) == 22
     assert code_of(WishChangedError) == "wish_changed"
     assert len(set(codes)) == len(codes)
     assert all(code == code.lower() and " " not in code for code in codes)

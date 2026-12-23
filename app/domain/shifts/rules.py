@@ -21,6 +21,7 @@ from app.domain.shifts.errors import (
     NotQualifiedError,
     NotQualifiedWarning,
     OutsidePoolWarning,
+    AbsenceApprovalRequiredError,
     OverlappingShiftError,
     PlaceTakenError,
     PrerequisiteNotMetError,
@@ -107,6 +108,7 @@ class PlacementFacts:
     week_off: bool = False
     # On trial for the shift's group: a leader places them, they never take a place themselves.
     on_trial: bool = False
+    absence_shift: int | None = None
 
 
 # Refusals a leader may confirm: the placement is then made, with a red warning instead. Every
@@ -151,6 +153,11 @@ def check_placement(facts: PlacementFacts, *, override: bool = False) -> Check:
     overlapping = [s for s in others if s.overlaps(facts.span)]
     if overlapping:
         check.refusals.append(OverlappingShiftError(overlapping[0].shift_id))
+    elif facts.absence_shift is not None:
+        check.refusals.append(
+            AbsenceApprovalRequiredError() if facts.by_leader
+            else OverlappingShiftError.for_absence(facts.absence_shift)
+        )
     elif any(s.day() == facts.span.day() for s in others):
         check.warnings.append(MultipleShiftsOnDayWarning(facts.volunteer_id, facts.span.day()))
     monday = week_start(facts.span.day())

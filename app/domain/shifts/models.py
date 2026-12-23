@@ -14,6 +14,21 @@ from app.domain.shifts.tables import WeekState, WishAnswer
 
 
 @dataclass(frozen=True, slots=True)
+class ApprovalTarget:
+    """Details copied from one receiving board. Never a lookup into another board."""
+
+    group_id: int
+    group_name: str
+    shift_id: int
+    starts_at: datetime
+    ends_at: datetime
+    place_id: int
+    position: int
+    place_kind: PlaceKind
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
 class Actor:
     """Who calls the service: a leader (Admin, or Gruppeadmin of some groups), a volunteer acting
     for themselves, or both. ``volunteer_id`` is the caller's own volunteer profile, if any."""
@@ -85,6 +100,7 @@ class ShiftView:
     warnings: list[ShiftWarning]
     # Who asked for the shift after the week was published and is not on it.
     requested_by: list[int] = field(default_factory=list)
+    previous_wishes: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
