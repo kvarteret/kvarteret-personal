@@ -2181,3 +2181,65 @@ async def test_cover18_ask_choice_needs_a_current_ask_and_separate_absence_appro
     await service.set_wishes(KARI, [(late.shift_id, WishAnswer.WANT)], actor)
     placed = await service.place_volunteer(place, KARI, planner, from_ask=True)
     assert placed.placement.volunteer_id == KARI
+
+
+async def test_only_current_planners_of_the_shift_bar_read_absence_reasons(session) -> None:
+    service = ShiftsService(
+        ShiftsRepository(), clock=lambda: NOW, absence_planner_roles={STJERNESALEN: {3, 4}, GRONDAHLS: {2}}
+    )
+    await _setup_stjernesalen(service)
+    bar_leader, personnel, shift_leader, visitor_leader = [Actor(uuid4()) for _ in range(4)]
+    await session.execute(text("""
+        INSERT INTO public.assignment_roles (id, name, group_id, penguin_points)
+        VALUES (3, 'Barleder', 2, 1), (4, 'Personalansvarlig', 2, 1)
+    """))
+    await session.execute(text("""
+        INSERT INTO public.role_assignments (volunteer_id, group_id, role_id, semester, contract_signed)
+        VALUES (10, 2, 3, 20271, true), (13, 2, 4, 20271, true), (12, 2, 3, 20262, true)
+    """))
+    for actor, volunteer, group in [
+        (bar_leader, KARI, STJERNESALEN), (personnel, SARA, STJERNESALEN),
+        (shift_leader, EVEN, SKJENKE), (visitor_leader, OLA, GRONDAHLS),
+    ]:
+        await session.execute(text("""
+            INSERT INTO public.user_accounts (volunteer_id, auth_user_id, username, email, role,
+                onboarding_status, created_at, updated_at)
+            VALUES (:id, :auth, :name, :email, 'Gruppeadmin', 'active', now(), now())
+        """), {"id": volunteer, "auth": actor.auth_user_id, "name": str(volunteer),
+               "email": f"{volunteer}@example.test"})
+        await session.execute(text("""
+            INSERT INTO public.group_admin_memberships (auth_user_id, group_id, created_at)
+            VALUES (:auth, :group, now())
+        """), {"auth": actor.auth_user_id, "group": group})
+
+    place = (await _places(service))["skjenker1"]
+    visitor = await service.place_volunteer(place, OLA, bar_leader)
+    await service.publish_week(STJERNESALEN, WEEK, bar_leader)
+    await service.report_absence(visitor.placement.placement_id, Actor(None, volunteer_id=OLA), "fixture")
+
+    async def holder(actor, reader=service):
+        board = await reader.get_week(STJERNESALEN, WEEK, actor)
+        [placement] = board.shifts[0].places[1].placements
+        return placement
+
+    for planner in (bar_leader, personnel):
+        absent = await holder(planner)
+        assert absent.absent and absent.absence_message == "fixture"
+    for leader in (shift_leader, ADMIN):
+        absent = await holder(leader)
+        assert absent.absent and absent.absence_message is None
+    assert (await holder(bar_leader, _service())).absence_message is None
+    with pytest.raises(NotPermittedError):
+        await holder(visitor_leader)
+
+    await session.execute(text("UPDATE public.assignment_roles SET archived = true WHERE id = 3"))
+    assert (await holder(bar_leader)).absence_message is None
+    await session.execute(text("UPDATE public.assignment_roles SET archived = false, group_id = 3 WHERE id = 3"))
+    assert (await holder(bar_leader)).absence_message is None
+    await session.execute(text("UPDATE public.assignment_roles SET group_id = 2 WHERE id = 3"))
+    await session.execute(text("DELETE FROM public.role_assignments WHERE role_id = 3"))
+    assert (await holder(bar_leader)).absence_message is None
+    await service.place_volunteer(place, KARI, personnel)
+    replacement = await holder(personnel)
+    assert replacement.volunteer_id == KARI
+    assert not replacement.absent and replacement.absence_message is None
