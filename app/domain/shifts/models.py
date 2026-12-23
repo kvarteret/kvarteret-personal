@@ -308,6 +308,7 @@ class WishItem:
     starts_at: datetime
     ends_at: datetime
     answer: WishAnswer | None
+    shift_number: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,6 +322,8 @@ class Template:
     end_time: time
     active: bool
     places: list[PlaceKind]
+    shift_number: int | None = None
+    number_override: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

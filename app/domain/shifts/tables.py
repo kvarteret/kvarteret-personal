@@ -111,6 +111,8 @@ shift_templates = Table(
     Column("end_time", Time, nullable=False),
     Column("active", Boolean, nullable=False, server_default=true()),
     _created_at(),
+    Column("number_override", SmallInteger),
+    CheckConstraint("number_override > 0", name="shift_templates_number_override_positive"),
     CheckConstraint("weekday BETWEEN 0 AND 6", name="shift_templates_weekday_valid"),
 )
 
@@ -141,6 +143,8 @@ shifts = Table(
     Column("ends_at", DateTime(timezone=True), nullable=False),
     Column("cancelled", Boolean, nullable=False, server_default=false()),
     _created_at(),
+    Column("shift_number", SmallInteger),
+    CheckConstraint("shift_number > 0", name="shifts_shift_number_positive"),
     CheckConstraint("ends_at > starts_at", name="shifts_ends_after_start"),
     # One generated shift per template and start, so generating twice adds nothing.
     UniqueConstraint("template_id", "starts_at", name="shifts_template_start_key"),

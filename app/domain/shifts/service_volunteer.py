@@ -269,7 +269,7 @@ class VolunteerMixin(ShiftsServiceBase):
         return [
             WishItem(
                 s["id"], s["group_id"], s["title"], s["starts_at"], s["ends_at"],
-                facts.wish(volunteer_id, s),
+                facts.wish(volunteer_id, s), s["shift_number"],
             )
             for s in shift_rows
             if facts.week_state(s) is WeekState.DRAFT

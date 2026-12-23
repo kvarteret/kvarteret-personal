@@ -101,6 +101,7 @@ async def test_a_volunteer_answers_for_a_draft_week(places, client) -> None:
     wishes = (await client.get(f"{BASE}/wishes", params={"month": "2027-01"})).json()
     next_friday = [w for w in wishes if w["starts_at"].startswith("2027-01-22")]
     assert len(next_friday) == 1 and next_friday[0]["answer"] is None
+    assert next_friday[0]["shift_number"] == 1
 
     payload = {"answers": [{"shift_id": next_friday[0]["shift_id"], "answer": "want"}]}
     assert (await client.put(f"{BASE}/wishes", json=payload)).status_code == 204
