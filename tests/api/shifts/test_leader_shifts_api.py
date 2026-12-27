@@ -126,6 +126,7 @@ def test_the_week_comes_with_its_version_and_the_board_as_data(api):
                 ])],
                 WishCounts(want=1, unanswered=3),
                 [NoApprovedVolunteerOnShiftWarning(21)],
+                requested_by=[8], ask_revisions={8: "b" * 64},
             )
         ],
         version=5,
@@ -135,6 +136,7 @@ def test_the_week_comes_with_its_version_and_the_board_as_data(api):
     body = response.json()
     assert body["version"] == 5
     shift = body["shifts"][0]
+    assert shift["ask_revisions"] == {"8": "b" * 64}
     assert shift["places"][0]["placements"][0]["name"] == "Kari B"
     assert shift["wish_counts"] == {"want": 1, "can": 0, "cannot": 0, "unanswered": 3}
     assert shift["warnings"] == [
@@ -154,7 +156,8 @@ def test_if_match_is_sent_on_and_a_changed_week_is_refused(api):
     # The new version comes back, for the next change.
     assert placed.headers["etag"] == '"6"'
     api.service.place_volunteer.assert_awaited_once_with(
-        31, 7, api.actor, override=True, from_suggestion=False, from_ask=False, expected_version=5
+        31, 7, api.actor, override=True, from_suggestion=False, from_ask=False, ask_revision=None,
+        expected_version=5
     )
     api.service.place_volunteer.side_effect = WeekChangedError(6)
     changed = api.client.post(f"{BASE}/places/31/placements", json=payload, headers=headers)
@@ -170,13 +173,14 @@ def test_manual_ask_confirmation_keeps_the_ask_precondition(api):
     api.service.place_volunteer.side_effect = WishChangedError(21)
     response = api.client.post(
         f"{BASE}/places/31/placements",
-        json={"volunteer_id": 7, "override": True, "from_ask": True},
+        json={"volunteer_id": 7, "override": True, "from_ask": True, "ask_revision": "a" * 64},
         headers={**WRITE, "If-Match": '"5"'},
     )
     assert response.status_code == 409
     assert response.json() == {"code": "wish_changed", "data": {"shift_id": 21}}
     api.service.place_volunteer.assert_awaited_once_with(
-        31, 7, api.actor, override=True, from_suggestion=False, from_ask=True, expected_version=5
+        31, 7, api.actor, override=True, from_suggestion=False, from_ask=True, ask_revision="a" * 64,
+        expected_version=5
     )
 
 
@@ -194,10 +198,10 @@ def test_the_pool_shows_who_is_on_trial(api):
 
 
 def test_suggestions_carry_their_reason_as_data(api):
-    api.service.suggest_placements.return_value = [Suggestion(31, 21, 7, WishAnswer.WANT, 2)]
+    api.service.suggest_placements.return_value = [Suggestion(31, 21, 7, WishAnswer.WANT, 2, ask_revision="a" * 64)]
     assert api.client.get(f"{BASE}/groups/2/weeks/2027-01-11/suggestions").json() == [
         {"place_id": 31, "shift_id": 21, "volunteer_id": 7, "answer": "want",
-         "shifts_so_far": 2, "role": None}
+         "shifts_so_far": 2, "role": None, "ask_revision": "a" * 64}
     ]
 
 

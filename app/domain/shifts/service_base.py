@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from collections import Counter
 from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime, time, timedelta
@@ -235,7 +236,7 @@ class ShiftsServiceBase:
 
     async def _requests(
         self, shift_rows: list[Row], weeks: dict[tuple[int, date], Row]
-    ) -> dict[int, set[int]]:
+    ) -> dict[int, dict[int, str]]:
         """Per shift, who asked for it: "want" set after its week was published. A "want" from
         while the week was planned is a wish the leaders have already seen, not a request waiting
         for an answer. The leader page and the volunteer's free places both use this."""
@@ -244,11 +245,14 @@ class ShiftsServiceBase:
             week = weeks.get(_week_of(shift)) or {}
             if week.get("state") == WeekState.PUBLISHED and week.get("published_at"):
                 published.setdefault(_week_of(shift), []).append(shift["id"])
-        asked: dict[int, set[int]] = {}
+        asked: dict[int, dict[int, str]] = {}
         for r in await self.repository.requests(
             [(ids, weeks[week]["published_at"]) for week, ids in published.items()]
         ):
-            asked.setdefault(r["shift_id"], set()).add(r["volunteer_id"])
+            # Keep the write time private. The revision is a precondition, never authorization.
+            stamp = r["updated_at"].astimezone(UTC).isoformat()
+            identity = f"{r['shift_id']}:{r['volunteer_id']}:{stamp}"
+            asked.setdefault(r["shift_id"], {})[r["volunteer_id"]] = sha256(identity.encode()).hexdigest()
         return asked
 
     @staticmethod

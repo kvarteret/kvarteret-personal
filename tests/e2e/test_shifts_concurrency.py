@@ -348,3 +348,43 @@ async def test_generation_waits_for_closed_period_change(e2e_engine, places, dry
         assert len(week.shifts) == (1 if reopen and not dry_run else 0)
 
     await _in_own_transaction(e2e_engine, verify)
+
+
+@pytest.mark.parametrize("mode", ["ask", "override", "suggestion"])
+async def test_replaced_ask_under_shift_lock(e2e_engine, places, mode):
+    sid = places["shift"]
+    actor = Actor(uuid4(), volunteer_id=KARI)
+
+    async def prepare(service):
+        await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+        await service.set_wishes(KARI, [(sid, WishAnswer.WANT)], actor)
+        return await service.get_week(STJERNESALEN, WEEK, ADMIN)
+
+    async def replace(service):
+        await service.set_wishes(KARI, [(sid, WishAnswer.CANNOT)], actor)
+        await service.set_wishes(KARI, [(sid, WishAnswer.WANT)], actor)
+
+    board = await _in_own_transaction(e2e_engine, prepare)
+    original = board.shifts[0].ask_revisions[KARI]
+
+    def save(service, revision):
+        return service.place_volunteer(
+            places["skjenker1"], KARI, ADMIN, from_ask=mode != "suggestion",
+            override=mode == "override", from_suggestion=mode == "suggestion",
+            ask_revision=revision, expected_version=board.version,
+        )
+
+    result = await _while_first_is_open(e2e_engine, replace, lambda s: save(s, original))
+    assert isinstance(result, WishChangedError)
+    fresh = await _in_own_transaction(e2e_engine, lambda s: s.get_week(STJERNESALEN, WEEK, ADMIN))
+    assert fresh.version == board.version
+    assert fresh.shifts[0].requested_by == [KARI]
+    revision = fresh.shifts[0].ask_revisions[KARI]
+    assert revision != original
+    await _in_own_transaction(
+        e2e_engine, lambda s: s.set_wishes(OLA, [(sid, WishAnswer.WANT)], Actor(uuid4(), volunteer_id=OLA))
+    )
+    placed = await _in_own_transaction(e2e_engine, lambda s: save(s, revision))
+    assert placed.placement.volunteer_id == KARI
+    after = await _in_own_transaction(e2e_engine, lambda s: s.get_week(STJERNESALEN, WEEK, ADMIN))
+    assert set(after.shifts[0].ask_revisions) == {OLA}

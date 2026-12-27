@@ -101,6 +101,7 @@ class ShiftView:
     # Who asked for the shift after the week was published and is not on it.
     requested_by: list[int] = field(default_factory=list)
     previous_wishes: list[int] = field(default_factory=list)
+    ask_revisions: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +199,7 @@ class Suggestion:
     shifts_so_far: int
     # "trainee" or "trainer" on a training shift, otherwise None.
     role: str | None = None
+    ask_revision: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

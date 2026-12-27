@@ -163,6 +163,7 @@ class WeekPlanningMixin(BoardMixin):
         override: bool = False,
         from_suggestion: bool = False,
         from_ask: bool = False,
+        ask_revision: str | None = None,
         expected_version: int | None = None,
     ) -> PlacementResult:
         _place, shift = await self._shift_of_place(place_id, lock=True)
@@ -175,6 +176,7 @@ class WeekPlanningMixin(BoardMixin):
             raise NotFoundError("Volunteer", volunteer_id)
         await self.repository.lock_volunteers({volunteer_id})
         facts = await self._facts(shift, volunteer_id)
+        from_ask = from_ask or ask_revision is not None
         if from_ask or from_suggestion:
             if not by_leader or (from_suggestion and override):
                 raise NotPermittedError()
@@ -185,7 +187,8 @@ class WeekPlanningMixin(BoardMixin):
             if from_ask or facts.week_state(shift) == WeekState.PUBLISHED:
                 weeks = await self.repository.weeks_of({_week_of(shift)})
                 asked = await self._requests([shift], weeks)
-                if volunteer_id not in asked.get(shift["id"], set()):
+                current = asked.get(shift["id"], {}).get(volunteer_id)
+                if current is None or (ask_revision is not None and current != ask_revision):
                     raise WishChangedError(shift["id"])
             elif facts.wish(volunteer_id, shift) not in (WishAnswer.CAN, WishAnswer.WANT):
                 raise WishChangedError(shift["id"])
