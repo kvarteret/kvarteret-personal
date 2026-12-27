@@ -330,9 +330,7 @@ async def test_both_arriving_at_21_gives_nobody_on_the_shift(session) -> None:
     ) in result.warnings
 
 
-async def test_a_shift_elsewhere_at_the_same_time_is_refused(session) -> None:
-    service = _service()
-    await _setup_stjernesalen(service)
+async def _setup_grondahls(service: ShiftsService) -> None:
     await service.save_group_settings(GroupSettings(GRONDAHLS, True, SKJENKE), ADMIN)
     await service.save_template(
         Template(None, GRONDAHLS, 1, "Kveld", 4, time(22), time(2), True,
@@ -340,6 +338,12 @@ async def test_a_shift_elsewhere_at_the_same_time_is_refused(session) -> None:
         ADMIN,
     )
     await service.generate_shifts(GRONDAHLS, WEEK, FRIDAY, ADMIN)
+
+
+async def test_a_shift_elsewhere_at_the_same_time_is_refused(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    await _setup_grondahls(service)
     places = await _places(service)
     await service.place_volunteer(places["skjenker1"], OLA, ADMIN)
     grondahls = await service.get_week(GRONDAHLS, WEEK, ADMIN)
@@ -1159,6 +1163,57 @@ async def test_kurs32_inherited_requirement_can_be_waived_only_in_scope(session)
     await kurs.set_requirement(1, STJERNESALEN, "inherit", manager=leader)
     with pytest.raises(ConfirmationRequiredError):
         await service.place_volunteer(place, SARA, ADMIN)
+
+
+async def test_suggestions_respect_inherited_courses_and_local_exemptions(session) -> None:
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    service = _service()
+    courses = CoursesService(CoursesRepository())
+    await _setup_stjernesalen(service)
+    await _setup_grondahls(service)
+    for group, volunteer in [(STJERNESALEN, KARI), (GRONDAHLS, OLA)]:
+        shift = (await service.get_week(group, WEEK, ADMIN)).shifts[0]
+        actor = Actor(uuid4(), volunteer_id=volunteer)
+        await service.set_wishes(volunteer, [(shift.shift_id, WishAnswer.WANT)], actor)
+
+    async def suggested(group: int) -> list[int]:
+        suggestions = await service.suggest_placements(group, WEEK, ADMIN)
+        week = await service.get_week(group, WEEK, ADMIN)
+        assert all(not place.placements for shift in week.shifts for place in shift.places)
+        return [s.volunteer_id for s in suggestions]
+
+    assert await suggested(STJERNESALEN) == [KARI]
+    assert await suggested(GRONDAHLS) == [OLA]
+
+    await session.execute(
+        text("INSERT INTO public.courses (id, name) VALUES (2, 'HMS'), (3, 'Digital')")
+    )
+    await courses.set_requirement(2, SKJENKE, "on", manager=None, admin=True)
+    assert await suggested(STJERNESALEN) == []
+    await courses.set_requirement(2, STJERNESALEN, "off", manager=None, admin=True)
+    assert await suggested(STJERNESALEN) == [KARI]
+    assert await suggested(GRONDAHLS) == []
+    await courses.set_requirement(2, STJERNESALEN, "inherit", manager=None, admin=True)
+    assert await suggested(STJERNESALEN) == []
+
+    # For spring 2027, spring 2025 has expired and autumn 2025 still counts.
+    await courses.set_equivalence(2, 3, True)
+
+    async def complete_both(term: int) -> None:
+        await courses.create_course_completion(course_id=2, volunteer_id=OLA, year=2025, term=term)
+        await courses.create_course_completion(course_id=3, volunteer_id=KARI, year=2025, term=term)
+
+    await complete_both(1)
+    assert await suggested(GRONDAHLS) == []
+    assert await suggested(STJERNESALEN) == []
+    await complete_both(2)
+    assert await suggested(GRONDAHLS) == [OLA]
+    assert await suggested(STJERNESALEN) == [KARI]
+
+    await courses.set_equivalence(2, 3, False)
+    assert await suggested(STJERNESALEN) == []
 
 
 async def test_kurs32_equivalent_courses_satisfy_both_requirements_without_copying(
