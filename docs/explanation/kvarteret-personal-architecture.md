@@ -157,7 +157,7 @@ The three largest modules separate reads from writes with the same shape, establ
 - `service.py` — writes, validation, orchestration; inherits the queries class.
 - `repository.py` — write-side statements and the record loads the workflow needs.
 - `models.py` — dataclasses, errors, protocols (where the module is big enough to warrant it).
-- `volunteers` additionally keeps its search/ranking SQL in `search_sql.py`; `volunteer_applications` additionally has `state_machine.py`, `workflow.py`, and `side_effects.py` (see [the lifecycle explanation](volunteer-application-lifecycle.md) and ADR-001/ADR-003).
+- `volunteers` additionally keeps its search/ranking SQL in `search_sql.py`; `volunteer_applications` keeps invitation and role availability queries in `invitation_repository.py`, trial and promotion decisions in `assignment_service.py`, and additionally has `state_machine.py`, `workflow.py`, and `side_effects.py` (see [the lifecycle explanation](volunteer-application-lifecycle.md) and ADR-001/ADR-003).
 
 No file in `app/domain` exceeds the ~800-line cap.
 
