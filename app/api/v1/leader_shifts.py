@@ -185,6 +185,7 @@ class ShiftViewOut(_Out):
     warnings: list[ShiftsWarningBody]
     # Volunteers who asked for the shift after the week was published and are not on it.
     requested_by: list[int]
+    ask_revisions: dict[int, str]
     previous_wishes: list[int]
 
 
@@ -234,6 +235,7 @@ def _shift_view(s: ShiftView) -> ShiftViewOut:
         wish_counts=WishCountsOut.model_validate(s.wish_counts),
         warnings=warning_bodies(s.warnings),
         requested_by=s.requested_by,
+        ask_revisions=s.ask_revisions,
         previous_wishes=s.previous_wishes,
     )
 
@@ -306,6 +308,7 @@ class SuggestionOut(_Out):
     shifts_so_far: int
     # "trainee" or "trainer" on a training shift.
     role: str | None = None
+    ask_revision: str | None = None
 
 
 @router.get("/groups", response_model=list[GroupOut], operation_id="listLeaderShiftGroups", responses=_ERRORS)
@@ -478,6 +481,7 @@ async def approve_simultaneous_work(
 class PlaceIn(_In):
     # A Planner who chose a current Ask requires it to remain active at save.
     from_ask: bool = False
+    ask_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     from_suggestion: bool = False
     volunteer_id: int
     # The leader confirms the red warnings that may be confirmed.
@@ -535,6 +539,7 @@ async def place(
         actor,
         from_suggestion=payload.from_suggestion,
         from_ask=payload.from_ask,
+        ask_revision=payload.ask_revision,
         override=payload.override,
         expected_version=_version(if_match),
     )

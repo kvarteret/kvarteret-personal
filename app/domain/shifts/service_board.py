@@ -98,6 +98,14 @@ class BoardMixin(ShiftsServiceBase):
                     ):
                         holders.append(Holder(kind, status, approved, trains))
                 places.append(PlaceView(place_id, kind, place["position"], placement_views))
+            placed = {
+                p["volunteer_id"] for p in facts.placements
+                if p["shift_id"] == shift["id"] and not p["absent"]
+            }
+            requests = {
+                vid: revision for vid, revision in asked.get(shift["id"], {}).items()
+                if vid not in placed
+            }
             views.append(
                 ShiftView(
                     shift_id=shift["id"],
@@ -118,19 +126,13 @@ class BoardMixin(ShiftsServiceBase):
                         if row.get("state") == WeekState.PUBLISHED
                         and not m.week_off
                         and facts.had_positive_wish(m.volunteer_id, shift)
-                        and m.volunteer_id not in asked.get(shift["id"], set())
+                        and m.volunteer_id not in asked.get(shift["id"], {})
                         and not facts.absent_from(m.volunteer_id, shift["id"])
                         and not any(p["volunteer_id"] == m.volunteer_id and p["shift_id"] == shift["id"]
                                     for p in facts.placements)
                     ),
-                    requested_by=sorted(
-                        asked.get(shift["id"], set())
-                        - {
-                            p["volunteer_id"]
-                            for p in facts.placements
-                            if p["shift_id"] == shift["id"] and not p["absent"]
-                        }
-                    ),
+                    requested_by=sorted(requests),
+                    ask_revisions=requests,
                 )
             )
         return Week(
@@ -417,7 +419,7 @@ class BoardMixin(ShiftsServiceBase):
             if not p["absent"] and week_starts <= p["starts_at"] < week_ends
         )
         def answer_for(volunteer_id: int, shift: Row) -> WishAnswer | None:
-            if state.get("state") == WeekState.PUBLISHED and volunteer_id not in asked.get(shift["id"], set()):
+            if state.get("state") == WeekState.PUBLISHED and volunteer_id not in asked.get(shift["id"], {}):
                 return None
             answer = None if facts.week_off(volunteer_id, shift) else facts.wish(volunteer_id, shift)
             return answer if answer in (WishAnswer.WANT, WishAnswer.CAN) else None
@@ -464,7 +466,10 @@ class BoardMixin(ShiftsServiceBase):
             answer = answer_for(volunteer_id, shift)
             assert answer is not None
             result.append(
-                Suggestion(place_id, shift["id"], volunteer_id, answer, so_far[volunteer_id], role)
+                Suggestion(
+                    place_id, shift["id"], volunteer_id, answer, so_far[volunteer_id], role,
+                    ask_revision=asked.get(shift["id"], {}).get(volunteer_id),
+                )
             )
             taken.add(volunteer_id)
             filled.add(place_id)
@@ -591,6 +596,7 @@ class BoardMixin(ShiftsServiceBase):
                     volunteer_id,
                     WishAnswer(wishes[(shift_id, volunteer_id)].value),
                     so_far[volunteer_id],
+                    ask_revision=asked.get(shift_id, {}).get(volunteer_id),
                 )
             )
         return sorted(result, key=lambda suggestion: suggestion.place_id)

@@ -251,13 +251,14 @@ async def test_legacy_batch_waiting_on_publication_cannot_become_an_ask(
     async with leader(e2e_engine) as service:
         repo = service.repository
         assert not await repo.wishes({KARI}, [a, b])
-        shift = await repo.shift(b)
-        week = await repo.week_row(STJERNESALEN, monday)
-        assert not await service._requests([shift], {(STJERNESALEN, monday): week})
+        board = await service.get_week(STJERNESALEN, monday, ADMIN)
+        shift = next(s for s in board.shifts if s.shift_id == b)
+        assert not shift.requested_by and not shift.ask_revisions
     # An explicit post-publication request is still allowed.
     response = await http_client.put(URL, json={"answers": [payload["answers"][1]]})
     assert response.status_code == 204
     async with leader(e2e_engine) as service:
-        assert await service._requests([shift], {(STJERNESALEN, monday): week}) == {
-            b: {KARI}
-        }
+        board = await service.get_week(STJERNESALEN, monday, ADMIN)
+        shift = next(s for s in board.shifts if s.shift_id == b)
+        assert shift.requested_by == [KARI]
+        assert set(shift.ask_revisions) == {KARI}

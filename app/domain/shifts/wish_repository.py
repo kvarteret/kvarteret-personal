@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import and_, case, func, or_, select
@@ -36,7 +36,7 @@ class WishRepository(SqlAlchemyRepository):
             for shift_ids, since in shifts_since
         ]
         return await self.fetch_all_mappings(
-            select(w.c.shift_id, w.c.volunteer_id).where(w.c.answer == "want", or_(*conditions))
+            select(w.c.shift_id, w.c.volunteer_id, w.c.updated_at).where(w.c.answer == "want", or_(*conditions))
         )
 
     async def weekday_wishes(self, volunteer_ids: set[int], semesters: set[int]) -> list[Row]:
@@ -107,7 +107,10 @@ class WishRepository(SqlAlchemyRepository):
                 ) if published else False,
                 "answer": stmt.excluded.answer,
                 "inherit": stmt.excluded.inherit,
-                "updated_at": stmt.excluded.updated_at,
+                # Distinguish successive writes even at the same clock tick.
+                "updated_at": func.greatest(
+                    stmt.excluded.updated_at, shift_wishes.c.updated_at + timedelta(microseconds=1)
+                ),
             },
         ))
 

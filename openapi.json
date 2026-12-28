@@ -3076,6 +3076,18 @@
       "PlaceIn": {
         "additionalProperties": false,
         "properties": {
+          "ask_revision": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ask Revision"
+          },
           "from_ask": {
             "default": false,
             "title": "From Ask",
@@ -3537,6 +3549,13 @@
       "ShiftViewOut": {
         "additionalProperties": false,
         "properties": {
+          "ask_revisions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Ask Revisions",
+            "type": "object"
+          },
           "cancelled": {
             "title": "Cancelled",
             "type": "boolean"
@@ -3611,6 +3630,7 @@
           "wish_counts",
           "warnings",
           "requested_by",
+          "ask_revisions",
           "previous_wishes"
         ],
         "title": "ShiftViewOut",
@@ -3684,6 +3704,17 @@
         "properties": {
           "answer": {
             "$ref": "#/components/schemas/WishAnswer"
+          },
+          "ask_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ask Revision"
           },
           "place_id": {
             "title": "Place Id",

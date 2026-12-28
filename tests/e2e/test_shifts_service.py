@@ -1986,12 +1986,18 @@ async def test_ask_supersedes_history_only_for_this_shift(session) -> None:
         return (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0]
 
     assert (await board()).previous_wishes == [KARI]
+    assert not (await board()).ask_revisions
     assert not await service.suggest_placements(STJERNESALEN, WEEK, ADMIN)
     for answer in (WishAnswer.WANT, WishAnswer.CANNOT, WishAnswer.WANT):
         await service.set_wishes(KARI, [(sid, answer)], actor)
         shift = await board()
         assert not shift.previous_wishes
         assert shift.requested_by == ([KARI] if answer == WishAnswer.WANT else [])
+        if answer == WishAnswer.WANT:
+            suggestions = await service.suggest_placements(STJERNESALEN, WEEK, ADMIN)
+            assert [s.ask_revision for s in suggestions] == [shift.ask_revisions[KARI]]
+        else:
+            assert not shift.ask_revisions
         if answer == WishAnswer.CANNOT:
             assert not await service.suggest_placements(STJERNESALEN, WEEK, ADMIN)
             with pytest.raises(WishChangedError):
@@ -2248,11 +2254,17 @@ async def test_ask_choice_needs_a_current_ask_and_separate_absence_approval(sess
     with pytest.raises(AbsenceApprovalRequiredError):
         await service.place_volunteer(place, KARI, planner, from_ask=True)
     target = await _approval_target(service, place)
+    board = await service.get_week(GRONDAHLS, WEEK, planner)
+    revision = next(s for s in board.shifts if s.shift_id == late.shift_id).ask_revisions[KARI]
+    with pytest.raises(NotPermittedError):
+        await service.place_volunteer(place, KARI, actor, ask_revision=revision)
     await service.approve_simultaneous_work(GRONDAHLS, target, KARI, planner)
     await service.set_wishes(KARI, [(late.shift_id, WishAnswer.CANNOT)], actor)
     with pytest.raises(WishChangedError):
         await service.place_volunteer(place, KARI, planner, from_ask=True)
     await service.set_wishes(KARI, [(late.shift_id, WishAnswer.WANT)], actor)
+    with pytest.raises(WishChangedError):
+        await service.place_volunteer(place, KARI, planner, ask_revision=revision)
     placed = await service.place_volunteer(place, KARI, planner, from_ask=True)
     assert placed.placement.volunteer_id == KARI
 

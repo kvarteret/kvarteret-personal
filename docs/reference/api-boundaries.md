@@ -252,6 +252,15 @@ In `app/api/v1/volunteer_shifts.py`, the mobile Placements read accepts
 Placements. Clients using this option must honour early departures and discard
 stale names when access changes. The default response omits the roster.
 
+When saving a Placement from an Ask, send the original `ask_revision`
+(64 lowercase hex digits) with `from_ask`. Read it from the Shift's
+`ask_revisions` by Volunteer ID or from the selected suggestion. Preserve the
+value across refreshes. A replacement Ask can leave the week version unchanged,
+so `If-Match` alone cannot detect it. Older callers without a revision can
+check only that an Ask is active. Deploy revision support to every Personal
+instance before enabling these writes in the Website's `actions/board.ts`.
+On a changed Ask, refresh and let the Planner choose again.
+
 ## Booking request capture
 
 The website now calls `POST /api/v1/booking-requests` before forwarding room or
