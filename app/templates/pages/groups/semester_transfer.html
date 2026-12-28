@@ -25,7 +25,22 @@
                 <div class="text-sm text-stone-700">{{ preview.target_semester_label or preview.target_semester }}</div>
                 <div class="text-sm text-stone-700">{% if candidate.contract_signed %}Signert tidligere{% else %}Usignert tidligere{% endif %}</div>
                 <input name="volunteer_ids" type="hidden" value="{{ candidate.volunteer_id }}">
-                <input name="role_ids" type="hidden" value="{{ candidate.role_id }}">
+                {% if candidate.archived %}
+                  <label class="grid gap-2">
+                    Arkivert verv · velg erstatning for {{ candidate.volunteer_name }}
+                    <select class="app-input" name="role_ids" required>
+                      <option value="">Velg aktivt verv</option>
+                      {% for role_id, name in preview.replacements %}
+                        <option value="{{ role_id }}">{{ name or ("Verv " ~ role_id) }}</option>
+                      {% endfor %}
+                    </select>
+                  </label>
+                  {% if not preview.replacements %}
+                    <p>Opprett eller gjenopprett et verv før overføring.</p>
+                  {% endif %}
+                {% else %}
+                  <input name="role_ids" type="hidden" value="{{ candidate.role_id }}">
+                {% endif %}
               </div>
             {% endif %}
           {% else %}

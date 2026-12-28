@@ -15,7 +15,7 @@ from app.dependencies import (
 )
 from app.errors import NotConfiguredError
 from app.observability import log_admin_activity
-from app.domain.groups.queries import directory_tree
+from app.domain.groups.queries import INVITATION_BLOCKER, directory_tree
 from app.domain.groups.service import GroupsService
 from app.shared.semester import get_current_semester_code
 from app.domain.role_assignments.semester_transfer import SemesterTransferService
@@ -26,6 +26,13 @@ from app.web.templates import templates
 _GROUP_PAGES_NOT_CONFIGURED = "Database-backed group views are not configured yet."
 
 router = APIRouter()
+
+
+def group_blocker_messages(blockers: list[str]) -> list[str]:
+    return [
+        "Vervet er brukt i en invitasjon og kan ikke slettes." if item == INVITATION_BLOCKER else item
+        for item in blockers
+    ]
 
 
 @router.get("/groups")
@@ -112,6 +119,7 @@ async def groups_detail(
             "can_manage_group": can_manage,
             "group": group,
             "directory": member_directory(group, get_settings(request).group_board),
+            "blocker_messages": group_blocker_messages,
             "group_options": [
                 option for option in group_options if option.group_id != group.group_id
             ],

@@ -75,3 +75,17 @@ async def test_group_directory_current_members_and_roles(e2e_engine, clean_datab
         assert directory.filled_positions == 2
         assert len(directory.board.people) == 1
         assert directory.vacancies == [("Child · Leader", 1), ("Child · Deputy", 1)]
+
+        # Archiving every role in a child removes vacancies, never the child or its members.
+        await session.execute(text("UPDATE assignment_roles SET archived = true WHERE group_id = 2"))
+        token = set_request_session(session)
+        try:
+            parent = await groups.get_group_detail(1)
+        finally:
+            reset_request_session(token)
+        assert [s.group_id for s in parent.subgroups] == [2, 4]
+        directory = member_directory(parent, config)
+        assert [a.role_name for a in directory.board.ordered[0].assignments] == [
+            "Treasurer", "Leader"
+        ]
+        assert directory.vacancies == []

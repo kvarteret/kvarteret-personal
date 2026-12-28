@@ -284,7 +284,11 @@ class AgentChatRepository(AgentSelectMixin):
         return await self.fetch_first_mapping(
             select(groups.c.name.label("group"), assignment_roles.c.name.label("role"))
             .select_from(assignment_roles.join(groups, groups.c.id == assignment_roles.c.group_id))
-            .where(assignment_roles.c.id == role_id, groups.c.id == group_id)
+            .where(
+                assignment_roles.c.id == role_id,
+                groups.c.id == group_id,
+                assignment_roles.c.archived.is_(False),
+            )
         )
 
     async def update_volunteer_fields(

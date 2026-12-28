@@ -1,6 +1,6 @@
 """Tables owned by the role_assignments module."""
 
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, Table, Text
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, Table, Text, false
 
 from app.db.metadata import public_metadata
 
@@ -10,6 +10,7 @@ assignment_roles = Table(
     Column("id", BigInteger, primary_key=True),
     Column("name", Text),
     Column("group_id", BigInteger, ForeignKey("public.groups.id"), nullable=False),
+    Column("archived", Boolean, nullable=False, server_default=false()),
     Column("penguin_points", Integer, nullable=False),
     Column("created_at", DateTime(timezone=True)),
 )

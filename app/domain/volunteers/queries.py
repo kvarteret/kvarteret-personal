@@ -342,7 +342,7 @@ class VolunteersQueries(SqlAlchemyRepository):
                 assignment_roles.c.name,
                 assignment_roles.c.penguin_points,
             )
-            .where(assignment_roles.c.group_id == group_id)
+            .where(assignment_roles.c.group_id == group_id, assignment_roles.c.archived.is_(False))
             .order_by(
                 assignment_roles.c.name.asc().nullslast(), assignment_roles.c.id.asc()
             )

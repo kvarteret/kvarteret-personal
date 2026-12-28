@@ -33,6 +33,7 @@ from app.domain.role_assignments.models import (
     DuplicateRoleAssignmentError,
     InvalidCourseCompletionError,
     InvalidRoleAssignmentError,
+    UnavailableAssignmentRoleError,
     RoleAssignmentNotFoundError,
 )
 from app.domain.role_assignments.models import (
@@ -290,6 +291,8 @@ async def volunteer_add_role_assignment(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
         ) from exc
+    except UnavailableAssignmentRoleError as exc:
+        raise HTTPException(status_code=400, detail="Velg et aktivt verv i den valgte gruppen.") from exc
     except (DuplicateRoleAssignmentError, InvalidRoleAssignmentError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -343,6 +346,8 @@ async def volunteer_update_role_assignment(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
         ) from exc
+    except UnavailableAssignmentRoleError as exc:
+        raise HTTPException(status_code=400, detail="Velg et aktivt verv i den valgte gruppen.") from exc
     except (DuplicateRoleAssignmentError, InvalidRoleAssignmentError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)

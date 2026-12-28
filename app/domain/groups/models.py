@@ -115,6 +115,7 @@ class GroupDetail:
     recruitment_contact_volunteer_name: str | None = None
     # The groups under this one, each with this semester's members.
     subgroups: list[SubgroupMembers] = field(default_factory=list)
+    archived_positions: list[GroupPositionItem] = field(default_factory=list)
 
     @property
     def current_member_count(self) -> int:

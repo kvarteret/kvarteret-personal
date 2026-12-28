@@ -19,8 +19,8 @@ from sqlalchemy import func, or_, select
 from app.db.session import current_session
 from app.domain.groups.tables import groups
 from app.domain.role_assignments.tables import assignment_roles, role_assignments
+from app.domain.audit.tables import domain_events
 from app.domain.volunteer_applications.tables import (
-    domain_events,
     volunteer_application_invites,
     volunteer_application_submissions,
 )

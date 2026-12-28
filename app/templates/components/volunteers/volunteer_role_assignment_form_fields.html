@@ -36,7 +36,7 @@
   <label class="grid gap-1">
     <span class="text-sm text-stone-500">Verv</span>
     <select class="app-input" name="role_id" required>
-      <option value="" {% if not role_options %}selected{% endif %} disabled>Velg verv</option>
+      <option value="" {% if selected_role_id not in role_options|map(attribute="role_id") %}selected{% endif %} disabled>Velg verv</option>
       {% for role in role_options %}
         <option value="{{ role.role_id }}" {% if role.role_id == selected_role_id %}selected{% endif %}>{{ role.role_name }}</option>
       {% endfor %}

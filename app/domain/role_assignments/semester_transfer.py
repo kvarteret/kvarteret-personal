@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sqlalchemy import func, insert, select
 
@@ -19,6 +19,10 @@ class SemesterTransferError(RuntimeError):
     pass
 
 
+class InvalidTransferRoleError(SemesterTransferError):
+    pass
+
+
 class SemesterTransferGroupNotFoundError(SemesterTransferError):
     pass
 
@@ -31,6 +35,7 @@ class SemesterTransferCandidate:
     role_name: str | None
     contract_signed: bool
     source_history_id: int
+    archived: bool = False
 
 
 @dataclass(slots=True)
@@ -42,6 +47,7 @@ class SemesterTransferPreview:
     target_semester: int
     target_semester_label: str | None
     candidates: list[SemesterTransferCandidate]
+    replacements: list[tuple[int, str | None]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -88,6 +94,7 @@ class SemesterTransferService(SqlAlchemyRepository):
                 ),
                 role_assignments.c.role_id,
                 assignment_roles.c.name.label("verv_navn"),
+                assignment_roles.c.archived,
                 role_assignments.c.contract_signed,
             )
             .select_from(
@@ -105,6 +112,14 @@ class SemesterTransferService(SqlAlchemyRepository):
         )
         member_rows = (await session.execute(members_stmt)).mappings().all()
 
+        replacements = []
+        if any(row["archived"] for row in member_rows):
+            choices = select(assignment_roles.c.id, assignment_roles.c.name).where(
+                assignment_roles.c.group_id == group_id,
+                assignment_roles.c.archived.is_(False),
+            ).order_by(assignment_roles.c.name, assignment_roles.c.id)
+            replacements = [(key, name) for key, name in await session.execute(choices)]
+
         resolved_target = target_semester or _default_target_semester(resolved_source)
         return SemesterTransferPreview(
             group_id=group_row["id"],
@@ -113,6 +128,7 @@ class SemesterTransferService(SqlAlchemyRepository):
             source_semester_label=format_semester_code(resolved_source),
             target_semester=resolved_target,
             target_semester_label=format_semester_code(resolved_target),
+            replacements=replacements,
             candidates=[
                 SemesterTransferCandidate(
                     volunteer_id=row["volunteer_id"],
@@ -120,6 +136,7 @@ class SemesterTransferService(SqlAlchemyRepository):
                     or f"Volunteer {row['volunteer_id']}",
                     role_id=row["role_id"],
                     role_name=row["verv_navn"],
+                    archived=bool(row["archived"]),
                     contract_signed=row["contract_signed"],
                     source_history_id=row["id"],
                 )
@@ -139,8 +156,24 @@ class SemesterTransferService(SqlAlchemyRepository):
         if not entries:
             return 0
         volunteer_ids = [entry.volunteer_id for entry in entries]
-        if not volunteer_ids:
-            return 0
+        # Lock choices until the batch commits, including when a preview is stale.
+        role_ids = {entry.role_id for entry in entries}
+        active = (
+            select(assignment_roles.c.id)
+            .where(
+                assignment_roles.c.group_id == group_id,
+                assignment_roles.c.archived.is_(False),
+                assignment_roles.c.id.in_(role_ids),
+            )
+            .order_by(assignment_roles.c.id)
+            .with_for_update(read=True)
+        )
+        unavailable = role_ids - set(await session.scalars(active))
+        if unavailable:
+            raise InvalidTransferRoleError(
+                f"Cannot transfer to semester {target_semester} in group {group_id}. "
+                f"Unavailable role IDs: {unavailable}."
+            )
         existing_stmt = (
             select(role_assignments.c.volunteer_id)
             .where(role_assignments.c.group_id == group_id)
@@ -152,6 +185,8 @@ class SemesterTransferService(SqlAlchemyRepository):
             row["volunteer_id"]
             for row in (await session.execute(existing_stmt)).mappings().all()
         }
+        # An archived role can be replaced by another role carried by the same person.
+        unique_entries = {(entry.volunteer_id, entry.role_id): entry for entry in entries}
         values = [
             {
                 "volunteer_id": entry.volunteer_id,
@@ -160,7 +195,7 @@ class SemesterTransferService(SqlAlchemyRepository):
                 "semester": target_semester,
                 "contract_signed": entry.contract_signed,
             }
-            for entry in entries
+            for entry in unique_entries.values()
             if entry.volunteer_id not in existing_volunteers
         ]
         if not values:

@@ -27,6 +27,11 @@ class InvalidRoleAssignmentError(RoleAssignmentsError):
     pass
 
 
+class UnavailableAssignmentRoleError(InvalidRoleAssignmentError):
+    def __init__(self, group_id: int, role_id: int) -> None:
+        super().__init__(f"Role {role_id} is not active in group {group_id}.")
+
+
 class DuplicateRoleAssignmentError(RoleAssignmentsError):
     pass
 

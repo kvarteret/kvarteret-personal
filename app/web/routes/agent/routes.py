@@ -18,6 +18,7 @@ from app.domain.agent_chat.service import (
     AgentUnavailableError,
     InvalidProposalError,
 )
+from app.domain.role_assignments.models import UnavailableAssignmentRoleError
 from app.observability import get_logger, log_admin_activity
 from app.web.csrf import CSRF_COOKIE_NAME
 from app.web.routes.agent.actions import AdminActionCatalog
@@ -134,6 +135,8 @@ async def agent_apply(
             runner=_internal_runner(request),
         )
     except InvalidProposalError as exc:
+        if isinstance(exc.__cause__, UnavailableAssignmentRoleError):
+            raise HTTPException(status_code=400, detail="Velg et aktivt verv i den valgte gruppen.") from exc
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
     log_admin_activity(
         request=request, user=current_user, action="agent.apply",
