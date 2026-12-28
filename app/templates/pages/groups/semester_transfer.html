@@ -13,10 +13,10 @@
 
     <section class="app-panel">
       <form action="/groups/{{ preview.group_id }}/semester-transfer" class="grid gap-6" method="post">
+        <input name="source_semester" type="hidden" value="{{ preview.source_semester }}">
         <input name="target_semester" type="hidden" value="{{ preview.target_semester }}">
         <div class="grid gap-0">
           {% for candidate in preview.candidates %}
-            {% if candidate.role_id %}
               <div class="grid gap-3 border-b border-stone-300 py-4 md:grid-cols-3 md:items-center">
                 <div>
                   <div class="text-lg font-medium tracking-tight text-stone-900">{{ candidate.volunteer_name }}</div>
@@ -25,13 +25,29 @@
                 <div class="text-sm text-stone-700">{{ preview.target_semester_label or preview.target_semester }}</div>
                 <div class="text-sm text-stone-700">{% if candidate.contract_signed %}Signert tidligere{% else %}Usignert tidligere{% endif %}</div>
                 <input name="volunteer_ids" type="hidden" value="{{ candidate.volunteer_id }}">
-                {% if candidate.archived %}
+                <input name="source_rows" type="hidden" value="{{ candidate.source_history_id }}:{{ candidate.role_id }}">
+                {% if candidate.target_roles %}
+                  <p>
+                    {% if candidate.archived or candidate.role_id is none %}
+                      {% if preview.replacements | selectattr("0", "in", candidate.target_roles) | list %}
+                        Har allerede verv i målsemesteret. Bare eksisterende aktive verv kan velges.
+                      {% else %}
+                        Konflikt i målsemesteret. Ingen aktive verv passer. Avklar vervene før overføring.
+                      {% endif %}
+                    {% elif candidate.role_id not in candidate.target_roles %}
+                      Konflikt i målsemesteret. Avklar eksisterende verv før overføring.
+                    {% else %}
+                      Vervet finnes allerede i målsemesteret.
+                    {% endif %}
+                  </p>
+                {% endif %}
+                {% if candidate.archived or candidate.role_id is none %}
                   <label class="grid gap-2">
-                    Arkivert verv · velg erstatning for {{ candidate.volunteer_name }}
+                    {{ "Arkivert verv" if candidate.archived else "Mangler verv" }} · velg erstatning for {{ candidate.volunteer_name }}
                     <select class="app-input" name="role_ids" required>
                       <option value="">Velg aktivt verv</option>
                       {% for role_id, name in preview.replacements %}
-                        <option value="{{ role_id }}">{{ name or ("Verv " ~ role_id) }}</option>
+                        <option value="{{ role_id }}"{% if candidate.target_roles and role_id not in candidate.target_roles %} disabled{% endif %}>{{ name or ("Verv " ~ role_id) }}</option>
                       {% endfor %}
                     </select>
                   </label>
@@ -42,7 +58,6 @@
                   <input name="role_ids" type="hidden" value="{{ candidate.role_id }}">
                 {% endif %}
               </div>
-            {% endif %}
           {% else %}
             <p class="text-sm text-stone-600">Ingen kildemedlemmer funnet for dette semesteret.</p>
           {% endfor %}

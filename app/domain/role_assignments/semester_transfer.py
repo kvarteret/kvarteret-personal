@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from sqlalchemy import func, insert, select
 
 from app.db.repository import SqlAlchemyRepository
 from app.domain.groups.tables import groups
 from app.domain.role_assignments.tables import assignment_roles, role_assignments
+from app.domain.audit.tables import domain_events
 from app.domain.volunteers.tables import volunteer_records
 from app.shared.semester import (
     format_semester_code,
@@ -16,6 +18,14 @@ from app.shared.semester import (
 
 
 class SemesterTransferError(RuntimeError):
+    pass
+
+
+class InvalidTransferSourceError(SemesterTransferError):
+    pass
+
+
+class TransferTargetConflictError(SemesterTransferError):
     pass
 
 
@@ -36,6 +46,7 @@ class SemesterTransferCandidate:
     contract_signed: bool
     source_history_id: int
     archived: bool = False
+    target_roles: set[int | None] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -54,6 +65,7 @@ class SemesterTransferPreview:
 class SemesterTransferEntry:
     volunteer_id: int
     role_id: int | None
+    source_row: str
     contract_signed: bool = False
 
 
@@ -113,7 +125,7 @@ class SemesterTransferService(SqlAlchemyRepository):
         member_rows = (await session.execute(members_stmt)).mappings().all()
 
         replacements = []
-        if any(row["archived"] for row in member_rows):
+        if any(row["archived"] or row["role_id"] is None for row in member_rows):
             choices = select(assignment_roles.c.id, assignment_roles.c.name).where(
                 assignment_roles.c.group_id == group_id,
                 assignment_roles.c.archived.is_(False),
@@ -121,6 +133,9 @@ class SemesterTransferService(SqlAlchemyRepository):
             replacements = [(key, name) for key, name in await session.execute(choices)]
 
         resolved_target = target_semester or _default_target_semester(resolved_source)
+        targets = await self._target_roles(
+            group_id, resolved_target, {row["volunteer_id"] for row in member_rows}
+        )
         return SemesterTransferPreview(
             group_id=group_row["id"],
             group_name=group_row["name"],
@@ -139,52 +154,86 @@ class SemesterTransferService(SqlAlchemyRepository):
                     archived=bool(row["archived"]),
                     contract_signed=row["contract_signed"],
                     source_history_id=row["id"],
+                    target_roles=targets.get(row["volunteer_id"], set()),
                 )
                 for row in member_rows
             ],
         )
 
+    async def _target_roles(
+        self, group_id: int, semester: int, volunteers: set[int], *, lock: bool = False
+    ) -> dict[int, set[int | None]]:
+        stmt = select(role_assignments.c.volunteer_id, role_assignments.c.role_id).where(
+            role_assignments.c.group_id == group_id,
+            role_assignments.c.semester == semester,
+            role_assignments.c.volunteer_id.in_(volunteers),
+        )
+        if lock:
+            stmt = stmt.order_by(role_assignments.c.id).with_for_update(read=True)
+        targets: dict[int, set[int | None]] = {}
+        for volunteer_id, role_id in await self.session.execute(stmt):
+            targets.setdefault(volunteer_id, set()).add(role_id)
+        return targets
+
     async def apply_transfer(
-        self, group_id: int, target_semester: int, entries: list[SemesterTransferEntry]
+        self, group_id: int, source_semester: int, target_semester: int,
+        entries: list[SemesterTransferEntry], *, actor_id: int,
     ) -> int:
         session = self.session
         group_exists = await session.scalar(
-            select(groups.c.id).where(groups.c.id == group_id).limit(1)
+            select(groups.c.id).where(groups.c.id == group_id).with_for_update()
         )
         if group_exists is None:
             raise SemesterTransferGroupNotFoundError(f"Group {group_id} was not found.")
-        if not entries:
-            return 0
-        volunteer_ids = [entry.volunteer_id for entry in entries]
-        # Lock choices until the batch commits, including when a preview is stale.
+        if target_semester <= source_semester or any(
+            code % 10 not in (1, 2) for code in (source_semester, target_semester)
+        ):
+            raise InvalidTransferSourceError("Expected a later target semester.")
+
+        # Serialize retries on the group and hold the source rows through insertion.
+        source = (
+            select(role_assignments.c.id, role_assignments.c.volunteer_id, role_assignments.c.role_id)
+            .where(
+                role_assignments.c.group_id == group_id,
+                role_assignments.c.semester == source_semester,
+            )
+            .order_by(role_assignments.c.id)
+            .with_for_update(read=True)
+        )
+        roster = {
+            (volunteer_id, f"{history_id}:{role_id}"): role_id
+            for history_id, volunteer_id, role_id in await session.execute(source)
+        }
+        submitted = {(entry.volunteer_id, entry.source_row) for entry in entries}
+        if not entries or len(entries) != len(roster) or submitted != roster.keys():
+            raise InvalidTransferSourceError("Source assignments no longer match the preview.")
+
+        volunteer_ids = {entry.volunteer_id for entry in entries}
         role_ids = {entry.role_id for entry in entries}
-        active = (
-            select(assignment_roles.c.id)
+        choices = (
+            select(assignment_roles.c.id, assignment_roles.c.archived)
             .where(
                 assignment_roles.c.group_id == group_id,
-                assignment_roles.c.archived.is_(False),
-                assignment_roles.c.id.in_(role_ids),
+                assignment_roles.c.id.in_(role_ids.union(roster.values())),
             )
             .order_by(assignment_roles.c.id)
             .with_for_update(read=True)
         )
-        unavailable = role_ids - set(await session.scalars(active))
-        if unavailable:
-            raise InvalidTransferRoleError(
-                f"Cannot transfer to semester {target_semester} in group {group_id}. "
-                f"Unavailable role IDs: {unavailable}."
-            )
-        existing_stmt = (
-            select(role_assignments.c.volunteer_id)
-            .where(role_assignments.c.group_id == group_id)
-            .where(role_assignments.c.semester == target_semester)
-            .where(role_assignments.c.volunteer_id.in_(volunteer_ids))
-        )
-        session = self.session
-        existing_volunteers = {
-            row["volunteer_id"]
-            for row in (await session.execute(existing_stmt)).mappings().all()
-        }
+        archived = dict((await session.execute(choices)).all())
+        for entry in entries:
+            original = roster[entry.volunteer_id, entry.source_row]
+            if archived.get(entry.role_id, True) or (
+                original is not None and not archived.get(original, False) and original != entry.role_id
+            ):
+                raise InvalidTransferRoleError(
+                    f"Invalid transfer role {entry.role_id} for group {group_id}."
+                )
+        targets = await self._target_roles(group_id, target_semester, volunteer_ids, lock=True)
+        for entry in entries:
+            if entry.volunteer_id in targets and entry.role_id not in targets[entry.volunteer_id]:
+                raise TransferTargetConflictError(
+                    f"Conflicting target assignments for volunteer {entry.volunteer_id}."
+                )
         # An archived role can be replaced by another role carried by the same person.
         unique_entries = {(entry.volunteer_id, entry.role_id): entry for entry in entries}
         values = [
@@ -196,12 +245,26 @@ class SemesterTransferService(SqlAlchemyRepository):
                 "contract_signed": entry.contract_signed,
             }
             for entry in unique_entries.values()
-            if entry.volunteer_id not in existing_volunteers
+            if entry.volunteer_id not in targets
         ]
         if not values:
             return 0
-        session = self.session
         await session.execute(insert(role_assignments), values)
+        await session.execute(
+            insert(domain_events).values(
+                event_type="group_semester_transferred",
+                actor_user_account_id=actor_id,
+                subject_type="group",
+                subject_id=group_id,
+                payload={
+                    "previous_state": "unassigned",
+                    "source_semester": source_semester,
+                    "target_semester": target_semester,
+                    "inserted_count": len(values),
+                },
+                occurred_at=datetime.now(UTC),
+            )
+        )
         return len(values)
 
 

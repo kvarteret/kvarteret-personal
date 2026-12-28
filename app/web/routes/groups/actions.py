@@ -26,8 +26,10 @@ from app.domain.groups.service import (
 )
 from app.domain.role_assignments.semester_transfer import (
     InvalidTransferRoleError,
+    InvalidTransferSourceError,
     SemesterTransferEntry,
     SemesterTransferService,
+    TransferTargetConflictError,
 )
 from app.domain.role_assignments.models import (
     DuplicateRoleAssignmentError,
@@ -470,26 +472,43 @@ async def group_history_delete(
 async def groups_apply_semester_transfer(
     request: Request,
     group_id: int,
-    target_semester: int = Form(...),
+    source_semester: int = Form(..., ge=1, le=POSTGRES_INT_MAX),
+    target_semester: int = Form(..., ge=1, le=POSTGRES_INT_MAX),
+    source_rows: list[str] = Form(...),
     volunteer_ids: list[int] = Form(default=[]),
     role_ids: list[str] = Form(default=[]),
     current_user=Depends(require_management_user),
     transfer_service: SemesterTransferService = Depends(get_semester_transfer_service),
 ):
-    if len(role_ids) != len(volunteer_ids):
+    if not len(role_ids) == len(volunteer_ids) == len(source_rows):
         raise HTTPException(status_code=422, detail="Velg et verv for hver frivillig.")
     entries = []
-    for volunteer_id, raw_role_id in zip(volunteer_ids, role_ids, strict=True):
+    for volunteer_id, raw_role_id, source_row in zip(
+        volunteer_ids, role_ids, source_rows, strict=True
+    ):
         role_id = _parse_required_int(raw_role_id)
         if role_id is None or not 1 <= role_id <= POSTGRES_INT_MAX:
             raise HTTPException(status_code=422, detail="Velg et aktivt verv for hver frivillig.")
-        entries.append(SemesterTransferEntry(volunteer_id=volunteer_id, role_id=role_id))
+        entries.append(
+            SemesterTransferEntry(volunteer_id=volunteer_id, role_id=role_id, source_row=source_row)
+        )
     try:
-        await transfer_service.apply_transfer(
+        inserted = await transfer_service.apply_transfer(
             group_id=group_id,
+            source_semester=source_semester,
             target_semester=target_semester,
             entries=entries,
+            actor_id=current_user.user_account_id,
         )
+    except TransferTargetConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Valgte verv stemmer ikke med eksisterende verv i målsemesteret. Ingen ble overført.",
+        ) from exc
+    except InvalidTransferSourceError as exc:
+        raise HTTPException(
+            status_code=409, detail="Kontroller semester og hent medlemslisten på nytt."
+        ) from exc
     except InvalidTransferRoleError as exc:
         raise HTTPException(status_code=409, detail="Velg et aktivt verv i gruppen for hver frivillig.") from exc
     return log_and_redirect(
@@ -498,6 +517,6 @@ async def groups_apply_semester_transfer(
         action="group.apply_semester_transfer",
         subject_type="group",
         subject_id=group_id,
-        details={"target_semester": target_semester, "entry_count": len(entries)},
+        details={"target_semester": target_semester, "entry_count": len(entries), "inserted_count": inserted},
         redirect_path=f"/groups/{group_id}",
     )

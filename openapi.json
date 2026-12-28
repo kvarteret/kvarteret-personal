@@ -470,7 +470,22 @@
             "title": "Role Ids",
             "type": "array"
           },
+          "source_rows": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Source Rows",
+            "type": "array"
+          },
+          "source_semester": {
+            "maximum": 2147483647.0,
+            "minimum": 1.0,
+            "title": "Source Semester",
+            "type": "integer"
+          },
           "target_semester": {
+            "maximum": 2147483647.0,
+            "minimum": 1.0,
             "title": "Target Semester",
             "type": "integer"
           },
@@ -484,7 +499,9 @@
           }
         },
         "required": [
-          "target_semester"
+          "source_semester",
+          "target_semester",
+          "source_rows"
         ],
         "title": "Body_groups_apply_semester_transfer_groups__group_id__semester_transfer_post",
         "type": "object"
