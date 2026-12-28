@@ -13,6 +13,7 @@ from app.dependencies import (
     require_authenticated_user,
     require_management_user,
 )
+from app.domain.courses.errors import CourseRequirementAccessDeniedError
 from app.domain.courses.service import (
     CourseCompletionNotFoundError,
     CourseDeleteBlockedError,
@@ -252,7 +253,7 @@ async def course_requirement(
             manager=user.auth_user_id,
             admin=has_permission(user, Permission.COURSE_WRITE),
         )
-    except PermissionError as exc:
+    except CourseRequirementAccessDeniedError as exc:
         raise HTTPException(status_code=403, detail="Group access required.") from exc
     return _saved(
         request,
