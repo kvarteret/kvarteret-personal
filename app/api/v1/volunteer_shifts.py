@@ -37,6 +37,7 @@ from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import InvalidInputError, NotFoundError, NotPermittedError
 from app.domain.shifts.models import Actor, FreePlace, PlacementResult
 from app.domain.shifts.service import ShiftsService
+from app.domain.shifts.service_wishes import DraftWish
 from app.domain.shifts.tables import WishAnswer
 
 RENEWED_TOKEN_HEADER = "X-Mobile-Card-Session-Token"
@@ -481,3 +482,40 @@ async def set_takes_trainees(
     except qualification_errors.QualificationNotFoundError as exc:
         raise NotFoundError("Qualification", group_id) from exc
     return OwnQualificationOut.model_validate(saved)
+
+
+class DraftSelectionIn(_In):
+    shift_ids: list[int] = Field(min_length=1, max_length=MAX_WISHES)
+
+
+class DraftWishState(_In):
+    shift_id: int
+    answer: WishAnswer | None
+    inherit: bool
+    revision: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class DraftChangesIn(_In):
+    answers: list[DraftWishState] = Field(min_length=1, max_length=MAX_WISHES)
+
+
+@router.post("/wishes/snapshot", operation_id="snapshotDraftWishes", responses=_ERRORS)
+async def snapshot_draft_wishes(
+    actor: Volunteer, service: Service, payload: DraftSelectionIn
+) -> list[DraftWishState]:
+    """Read effective answers and revisions for the selected draft shifts."""
+    return await service.draft_wishes(_vid(actor), payload.shift_ids, actor)
+
+
+@router.put("/wishes/draft", operation_id="changeDraftWishes", responses=_ERRORS)
+async def change_draft_wishes(
+    actor: Volunteer, service: Service, payload: DraftChangesIn
+) -> list[DraftWishState]:
+    """Match every revision or refuse the batch. Null with inherit=false clears.
+    Inherit=true uses the weekday default. Undo sends prior answers and inheritance
+    with the revisions returned by the save. Refresh after a lost response or conflict.
+    """
+    changes = [DraftWish(**item.model_dump()) for item in payload.answers]
+    return await service.draft_wishes(
+        _vid(actor), [item.shift_id for item in changes], actor, changes=changes
+    )

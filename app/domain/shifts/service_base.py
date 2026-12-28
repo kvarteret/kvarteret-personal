@@ -228,22 +228,6 @@ class ShiftsServiceBase:
         groups = await self._own_groups(volunteer_id, next_semester.date())
         return sorted((GroupRef(g, tree[g][1]) for g in groups), key=lambda g: g.name.casefold())
 
-    async def _request_groups(self, volunteer_id: int, day: date) -> set[int]:
-        """Enabled groups where the volunteer may ask for a shift in a published week: their own
-        bars, and every other bar whose pool they are in. Someone on trial stays in their own
-        bar; a leader may still place them elsewhere."""
-        own = await self._own_groups(volunteer_id, day)
-        if await self.repository.trials({volunteer_id}):
-            return own
-        tree = await self._tree()
-        member_of = await self._verv_groups(volunteer_id, day)
-        pooled = {
-            row["group_id"]
-            for row in await self.repository.enabled_settings()
-            if descendants(row["pool_group_id"] or row["group_id"], tree) & member_of
-        }
-        return own | pooled
-
     async def _requests(
         self, shift_rows: list[Row], weeks: dict[tuple[int, date], Row]
     ) -> dict[int, set[int]]:

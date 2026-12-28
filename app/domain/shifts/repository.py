@@ -586,25 +586,51 @@ class ShiftsRepository(SqlAlchemyRepository):
             )
         )
 
-    async def set_wish(self, volunteer_id: int, shift_id: int, answer: str) -> None:
+    async def lock_wishes(self, volunteer_id: int) -> None:
+        # Also covers missing rows and writes from older clients.
         await self.execute(
-            insert(shift_wishes)
-            .values(
-                volunteer_id=volunteer_id,
-                shift_id=shift_id,
-                answer=answer,
-                # The real time, compared with when the week was published.
-                updated_at=func.clock_timestamp(),
-            )
-            .on_conflict_do_update(
-                index_elements=[shift_wishes.c.shift_id, shift_wishes.c.volunteer_id],
-                set_={"answer": answer, "updated_at": func.clock_timestamp()},
-            )
+            select(func.pg_advisory_xact_lock(func.hashtextextended(f"wishes:{volunteer_id}", 0)))
         )
+
+    async def lock_wish_shifts(self, ids: list[int]) -> list[Row]:
+        return await self.fetch_all_mappings(
+            select(shifts)
+            .where(shifts.c.id.in_(ids))
+            .order_by(shifts.c.id)
+            .with_for_update(key_share=True)
+        )
+
+    async def set_wish(self, volunteer_id: int, shift_id: int, answer: str) -> None:
+        await self.lock_wishes(volunteer_id)
+        await self.write_locked_wishes(volunteer_id, [(shift_id, answer, False)])
+
+    async def write_locked_wishes(
+        self, volunteer_id: int, answers: list[tuple[int, str | None, bool]]
+    ) -> None:
+        """Caller holds lock_wishes. Real time distinguishes Wishes from post-publication Asks."""
+        stmt = insert(shift_wishes).values([
+            {
+                "volunteer_id": volunteer_id,
+                "shift_id": sid,
+                "answer": answer,
+                "inherit": inherit,
+                "updated_at": func.clock_timestamp(),
+            }
+            for sid, answer, inherit in answers
+        ])
+        await self.execute(stmt.on_conflict_do_update(
+            index_elements=[shift_wishes.c.shift_id, shift_wishes.c.volunteer_id],
+            set_={
+                "answer": stmt.excluded.answer,
+                "inherit": stmt.excluded.inherit,
+                "updated_at": stmt.excluded.updated_at,
+            },
+        ))
 
     async def set_weekday_wish(
         self, volunteer_id: int, semester: int, weekday: int, answer: str
     ) -> None:
+        await self.lock_wishes(volunteer_id)
         t = shift_weekday_wishes
         await self.execute(
             insert(t)

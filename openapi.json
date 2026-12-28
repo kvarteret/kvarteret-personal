@@ -1518,6 +1518,80 @@
         "title": "CopyWeekIn",
         "type": "object"
       },
+      "DraftChangesIn": {
+        "additionalProperties": false,
+        "properties": {
+          "answers": {
+            "items": {
+              "$ref": "#/components/schemas/DraftWishState"
+            },
+            "maxItems": 400,
+            "minItems": 1,
+            "title": "Answers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "answers"
+        ],
+        "title": "DraftChangesIn",
+        "type": "object"
+      },
+      "DraftSelectionIn": {
+        "additionalProperties": false,
+        "properties": {
+          "shift_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 400,
+            "minItems": 1,
+            "title": "Shift Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "shift_ids"
+        ],
+        "title": "DraftSelectionIn",
+        "type": "object"
+      },
+      "DraftWishState": {
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WishAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "inherit": {
+            "title": "Inherit",
+            "type": "boolean"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "shift_id": {
+            "title": "Shift Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "shift_id",
+          "answer",
+          "inherit",
+          "revision"
+        ],
+        "title": "DraftWishState",
+        "type": "object"
+      },
       "EventStatisticsAccessResponse": {
         "additionalProperties": false,
         "properties": {
@@ -6462,6 +6536,200 @@
           }
         },
         "summary": "Set Wishes",
+        "tags": [
+          "shifts"
+        ]
+      }
+    },
+    "/api/v1/mobile-card/shifts/wishes/draft": {
+      "put": {
+        "description": "Match every revision or refuse the batch. Null with inherit=false clears.\nInherit=true uses the weekday default. Undo sends prior answers and inheritance\nwith the revisions returned by the save. Refresh after a lost response or conflict.",
+        "operationId": "changeDraftWishes",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftChangesIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DraftWishState"
+                  },
+                  "title": "Response Changedraftwishes",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Missing, invalid or expired session."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "Not permitted, or the group is not enabled."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "Not found, or not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "A rule refuses this; the code says which."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "A value is wrong; data.field says which."
+          }
+        },
+        "summary": "Change Draft Wishes",
+        "tags": [
+          "shifts"
+        ]
+      }
+    },
+    "/api/v1/mobile-card/shifts/wishes/snapshot": {
+      "post": {
+        "description": "Read effective answers and revisions for the selected draft shifts.",
+        "operationId": "snapshotDraftWishes",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftSelectionIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DraftWishState"
+                  },
+                  "title": "Response Snapshotdraftwishes",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Missing, invalid or expired session."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "Not permitted, or the group is not enabled."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "Not found, or not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "A rule refuses this; the code says which."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "A value is wrong; data.field says which."
+          }
+        },
+        "summary": "Snapshot Draft Wishes",
         "tags": [
           "shifts"
         ]
