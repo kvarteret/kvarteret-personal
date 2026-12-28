@@ -4,6 +4,8 @@ from typing import Protocol
 from uuid import UUID
 
 from app.domain.courses.errors import (
+    CourseRequirementAccessDeniedError,
+    InvalidCourseRequirementModeError,
     CourseCompletionNotFoundError,
     CourseDeleteBlockedError,
     DuplicateCourseCompletionError,
@@ -99,7 +101,7 @@ class CoursesService(CoursesQueries):
         admin: bool = False,
     ) -> bool:
         if mode not in {"inherit", "on", "off"}:
-            raise ValueError(mode)
+            raise InvalidCourseRequirementModeError(course_id, group, mode)
         parents = {r["id"]: r["parent_group_id"] for r in await self.group_tree()}
         if group not in parents:
             return False
@@ -107,7 +109,7 @@ class CoursesService(CoursesQueries):
             manager is None
             or not set(lineage(group, parents)) & await self.repository.managed(manager)
         ):
-            raise PermissionError
+            raise CourseRequirementAccessDeniedError(course_id, group)
         return await self.repository.write_requirement(course_id, group, mode)
 
     async def set_active(self, course_id: int, active: bool) -> bool:

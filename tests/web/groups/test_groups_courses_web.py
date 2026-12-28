@@ -1057,7 +1057,7 @@ def test_course_management_controls_are_scoped():
     assert "1 av 2" in client.get("/courses?group=7").text
 
 
-def test_kurs32_equivalence_preview_and_scoped_actions():
+def test_equivalence_preview_and_scoped_actions():
     from app.domain.courses.models import CourseAlternative
 
     class Settings(FakeCoursesService):
@@ -1102,3 +1102,19 @@ def test_kurs32_equivalence_preview_and_scoped_actions():
     )
     override_authenticated_user(app, make_authenticated_user(UserRole.VIEWER))
     assert client.post("/courses/4/requirements", data=data).status_code == 403
+
+
+def test_group_leader_cannot_change_requirements_outside_their_groups():
+    from app.domain.courses.errors import CourseRequirementAccessDeniedError
+
+    class OutsideScope(FakeCoursesService):
+        async def set_requirement(self, course_id, group, mode, *, manager, admin):
+            raise CourseRequirementAccessDeniedError(course_id, group)
+
+    app = create_app()
+    app.dependency_overrides[get_courses_service] = OutsideScope
+    override_authenticated_user(app, make_authenticated_user(UserRole.GROUP_ADMIN))
+    client = TestClient(app)
+    response = client.post("/courses/4/requirements", data={"group": 7, "mode": "off"})
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Group access required."

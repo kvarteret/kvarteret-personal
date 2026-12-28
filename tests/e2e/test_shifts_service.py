@@ -11,6 +11,10 @@ import pytest_asyncio
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.courses.errors import (
+    CourseRequirementAccessDeniedError,
+    InvalidCourseRequirementModeError,
+)
 from app.db.session import reset_request_session, set_request_session
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
@@ -1118,7 +1122,7 @@ async def test_the_pool_says_what_is_approved_in_a_group_above(session) -> None:
     assert above[OLA] == above[SARA] == []
 
 
-async def test_kurs32_pause_preserves_history_and_stops_registration_and_block(session):
+async def test_pause_preserves_history_and_stops_registration_and_block(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService, InvalidCourseCompletionError
 
@@ -1137,7 +1141,20 @@ async def test_kurs32_pause_preserves_history_and_stops_registration_and_block(s
     assert len(await kurs.list_courses()) == 1
 
 
-async def test_kurs32_inherited_requirement_can_be_waived_only_in_scope(session):
+async def test_invalid_requirement_mode_identifies_course_and_group(session):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    courses = CoursesService(CoursesRepository())
+    with pytest.raises(InvalidCourseRequirementModeError) as caught:
+        await courses.set_requirement(1, STJERNESALEN, "invalid", manager=None, admin=True)
+
+    assert caught.value.course_id == 1
+    assert caught.value.group_id == STJERNESALEN
+    assert caught.value.mode == "invalid"
+
+
+async def test_inherited_requirement_can_be_waived_only_in_scope(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1150,8 +1167,10 @@ async def test_kurs32_inherited_requirement_can_be_waived_only_in_scope(session)
         {"id": leader},
     )
     for target in (SKJENKE, GRONDAHLS):
-        with pytest.raises(PermissionError):
+        with pytest.raises(CourseRequirementAccessDeniedError) as caught:
             await kurs.set_requirement(1, target, "off", manager=leader)
+        assert caught.value.course_id == 1
+        assert caught.value.group_id == target
     service = _service()
     await _setup_stjernesalen(service)
     await kurs.set_requirement(1, STJERNESALEN, "off", manager=leader)
@@ -1216,7 +1235,7 @@ async def test_suggestions_respect_inherited_courses_and_local_exemptions(sessio
     assert await suggested(STJERNESALEN) == []
 
 
-async def test_kurs32_equivalent_courses_satisfy_both_requirements_without_copying(
+async def test_equivalent_courses_satisfy_both_requirements_without_copying(
     session,
 ):
     from app.domain.courses.repository import CoursesRepository
@@ -1251,7 +1270,7 @@ async def test_kurs32_equivalent_courses_satisfy_both_requirements_without_copyi
         )
 
 
-async def test_kurs32_overview_counts_people_once_across_subgroups_and_semesters(
+async def test_overview_counts_people_once_across_subgroups_and_semesters(
     session,
 ):
     from app.domain.courses.repository import CoursesRepository
@@ -1280,7 +1299,7 @@ async def test_kurs32_overview_counts_people_once_across_subgroups_and_semesters
     assert detail.exceptions[0].group_name == "Stjernesalen"
 
 
-async def test_kurs32_inactive_history_is_searchable_but_volunteer_registration_is_closed(
+async def test_inactive_history_is_searchable_but_volunteer_registration_is_closed(
     session,
 ):
     from app.domain.courses.repository import CoursesRepository
@@ -1303,7 +1322,7 @@ async def test_kurs32_inactive_history_is_searchable_but_volunteer_registration_
         )
 
 
-async def test_kurs32_skonk_reads_effective_requirements_and_status(session):
+async def test_skonk_reads_effective_requirements_and_status(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1337,7 +1356,7 @@ async def test_kurs32_skonk_reads_effective_requirements_and_status(session):
     assert await required() == {SKJENKE, GRONDAHLS}
 
 
-async def test_kurs32_link_preview_covers_both_courses_exemptions_and_pauses(session):
+async def test_link_preview_covers_both_courses_exemptions_and_pauses(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1365,7 +1384,7 @@ async def test_kurs32_link_preview_covers_both_courses_exemptions_and_pauses(ses
     assert first.equivalents[0].groups == ["Expo"]
 
 
-async def test_kurs32_disabling_shared_requirement_only_changes_one_tree(session):
+async def test_disabling_shared_requirement_only_changes_one_tree(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1423,14 +1442,14 @@ async def test_kurs32_disabling_shared_requirement_only_changes_one_tree(session
     ]
 
 
-async def test_kurs32_parent_leader_and_equivalence_expiry(session):
+async def test_parent_leader_and_equivalence_expiry(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
     kurs = CoursesService(CoursesRepository())
     leader = uuid4()
     for actor in [None, leader]:
-        with pytest.raises(PermissionError):
+        with pytest.raises(CourseRequirementAccessDeniedError):
             await kurs.set_requirement(1, 2, "off", manager=actor)
     await session.execute(
         text(
