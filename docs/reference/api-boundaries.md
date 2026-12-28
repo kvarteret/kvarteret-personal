@@ -221,15 +221,45 @@ group or a group above it. Errors and warnings are codes with data, as in the
 volunteer API. Personal redirects `/skiftlista` to the website's page after
 login (`WEBSITE_BASE_URL`).
 
+Under `/api/v1/shifts`, the Website's `actions/board.ts` uses two distinct writes
+in `app/api/v1/leader_shifts.py`.
+
+- `POST /groups/{group_id}/places/{place_id}/absence-approval` sends
+  `volunteer_id` and the original `target` from the refusal. Keep its Group ID
+  and name, Shift ID, start, end, Place ID, position, kind and version together.
+  Approval permits that simultaneous work. It neither fills the Place nor
+  approves a different interval.
+- `POST /places/{place_id}/placements` sends `volunteer_id`. Set `from_ask`
+  for a selected Ask and `from_suggestion` for a suggestion. The server
+  rechecks the choice. A suggestion cannot use `override`. Refresh after a
+  stale choice. Deploy support for these fields before clients send them.
+
 The leader route `POST /api/v1/shifts/places/{place_id}/helpers` takes a full
 name in the JSON field `name`. A unique eligible match outside the Pool returns
 only `volunteer_id` and `name`. Confirmation uses the existing Placement write
 and rechecks the rules. The helper stays outside the Pool.
 
+For recurring Shift numbers, `actions/numbers.ts` uses
+`PUT /api/v1/shifts/groups/{group_id}/templates/{template_id}/number`.
+Send `expected_weekday` (Monday is 0), `expected` (the last `number_override`,
+including null) and `number` (1–32767 or null for automatic numbering).
+Refresh on a stale weekday or override. Use the returned template list for
+the schedule. The change applies to future generation. Migrate Personal and
+deploy this route before enabling the editor.
+
 In `app/api/v1/volunteer_shifts.py`, the mobile Placements read accepts
 `include_teammates=true` for same-Shift names and expiry times on published
 Placements. Clients using this option must honour early departures and discard
 stale names when access changes. The default response omits the roster.
+
+When saving a Placement from an Ask, send the original `ask_revision`
+(64 lowercase hex digits) with `from_ask`. Read it from the Shift's
+`ask_revisions` by Volunteer ID or from the selected suggestion. Preserve the
+value across refreshes. A replacement Ask can leave the week version unchanged,
+so `If-Match` alone cannot detect it. Older callers without a revision can
+check only that an Ask is active. Deploy revision support to every Personal
+instance before enabling these writes in the Website's `actions/board.ts`.
+On a changed Ask, refresh and let the Planner choose again.
 
 ## Booking request capture
 
