@@ -12,6 +12,10 @@ import pytest_asyncio
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.courses.errors import (
+    CourseRequirementAccessDeniedError,
+    InvalidCourseRequirementModeError,
+)
 from app.db.session import reset_request_session, set_request_session
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
@@ -349,9 +353,7 @@ async def test_both_arriving_at_21_gives_nobody_on_the_shift(session) -> None:
     ) in result.warnings
 
 
-async def test_a_shift_elsewhere_at_the_same_time_is_refused(session) -> None:
-    service = _service()
-    await _setup_stjernesalen(service)
+async def _setup_grondahls(service: ShiftsService) -> None:
     await service.save_group_settings(GroupSettings(GRONDAHLS, True, SKJENKE), ADMIN)
     await service.save_template(
         Template(None, GRONDAHLS, 1, "Kveld", 4, time(22), time(2), True,
@@ -359,6 +361,12 @@ async def test_a_shift_elsewhere_at_the_same_time_is_refused(session) -> None:
         ADMIN,
     )
     await service.generate_shifts(GRONDAHLS, WEEK, FRIDAY, ADMIN)
+
+
+async def test_a_shift_elsewhere_at_the_same_time_is_refused(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    await _setup_grondahls(service)
     places = await _places(service)
     await service.place_volunteer(places["skjenker1"], OLA, ADMIN)
     grondahls = await service.get_week(GRONDAHLS, WEEK, ADMIN)
@@ -1136,7 +1144,7 @@ async def test_the_pool_says_what_is_approved_in_a_group_above(session) -> None:
     assert above[OLA] == above[SARA] == []
 
 
-async def test_kurs32_pause_preserves_history_and_stops_registration_and_block(session):
+async def test_pause_preserves_history_and_stops_registration_and_block(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService, InvalidCourseCompletionError
 
@@ -1155,7 +1163,20 @@ async def test_kurs32_pause_preserves_history_and_stops_registration_and_block(s
     assert len(await kurs.list_courses()) == 1
 
 
-async def test_kurs32_inherited_requirement_can_be_waived_only_in_scope(session):
+async def test_invalid_requirement_mode_identifies_course_and_group(session):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    courses = CoursesService(CoursesRepository())
+    with pytest.raises(InvalidCourseRequirementModeError) as caught:
+        await courses.set_requirement(1, STJERNESALEN, "invalid", manager=None, admin=True)
+
+    assert caught.value.course_id == 1
+    assert caught.value.group_id == STJERNESALEN
+    assert caught.value.mode == "invalid"
+
+
+async def test_inherited_requirement_can_be_waived_only_in_scope(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1168,8 +1189,10 @@ async def test_kurs32_inherited_requirement_can_be_waived_only_in_scope(session)
         {"id": leader},
     )
     for target in (SKJENKE, GRONDAHLS):
-        with pytest.raises(PermissionError):
+        with pytest.raises(CourseRequirementAccessDeniedError) as caught:
             await kurs.set_requirement(1, target, "off", manager=leader)
+        assert caught.value.course_id == 1
+        assert caught.value.group_id == target
     service = _service()
     await _setup_stjernesalen(service)
     await kurs.set_requirement(1, STJERNESALEN, "off", manager=leader)
@@ -1183,7 +1206,58 @@ async def test_kurs32_inherited_requirement_can_be_waived_only_in_scope(session)
         await service.place_volunteer(place, SARA, ADMIN)
 
 
-async def test_kurs32_equivalent_courses_satisfy_both_requirements_without_copying(
+async def test_suggestions_respect_inherited_courses_and_local_exemptions(session) -> None:
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    service = _service()
+    courses = CoursesService(CoursesRepository())
+    await _setup_stjernesalen(service)
+    await _setup_grondahls(service)
+    for group, volunteer in [(STJERNESALEN, KARI), (GRONDAHLS, OLA)]:
+        shift = (await service.get_week(group, WEEK, ADMIN)).shifts[0]
+        actor = Actor(uuid4(), volunteer_id=volunteer)
+        await service.set_wishes(volunteer, [(shift.shift_id, WishAnswer.WANT)], actor)
+
+    async def suggested(group: int) -> list[int]:
+        suggestions = await service.suggest_placements(group, WEEK, ADMIN)
+        week = await service.get_week(group, WEEK, ADMIN)
+        assert all(not place.placements for shift in week.shifts for place in shift.places)
+        return [s.volunteer_id for s in suggestions]
+
+    assert await suggested(STJERNESALEN) == [KARI]
+    assert await suggested(GRONDAHLS) == [OLA]
+
+    await session.execute(
+        text("INSERT INTO public.courses (id, name) VALUES (2, 'HMS'), (3, 'Digital')")
+    )
+    await courses.set_requirement(2, SKJENKE, "on", manager=None, admin=True)
+    assert await suggested(STJERNESALEN) == []
+    await courses.set_requirement(2, STJERNESALEN, "off", manager=None, admin=True)
+    assert await suggested(STJERNESALEN) == [KARI]
+    assert await suggested(GRONDAHLS) == []
+    await courses.set_requirement(2, STJERNESALEN, "inherit", manager=None, admin=True)
+    assert await suggested(STJERNESALEN) == []
+
+    # For spring 2027, spring 2025 has expired and autumn 2025 still counts.
+    await courses.set_equivalence(2, 3, True)
+
+    async def complete_both(term: int) -> None:
+        await courses.create_course_completion(course_id=2, volunteer_id=OLA, year=2025, term=term)
+        await courses.create_course_completion(course_id=3, volunteer_id=KARI, year=2025, term=term)
+
+    await complete_both(1)
+    assert await suggested(GRONDAHLS) == []
+    assert await suggested(STJERNESALEN) == []
+    await complete_both(2)
+    assert await suggested(GRONDAHLS) == [OLA]
+    assert await suggested(STJERNESALEN) == [KARI]
+
+    await courses.set_equivalence(2, 3, False)
+    assert await suggested(STJERNESALEN) == []
+
+
+async def test_equivalent_courses_satisfy_both_requirements_without_copying(
     session,
 ):
     from app.domain.courses.repository import CoursesRepository
@@ -1218,7 +1292,7 @@ async def test_kurs32_equivalent_courses_satisfy_both_requirements_without_copyi
         )
 
 
-async def test_kurs32_overview_counts_people_once_across_subgroups_and_semesters(
+async def test_overview_counts_people_once_across_subgroups_and_semesters(
     session,
 ):
     from app.domain.courses.repository import CoursesRepository
@@ -1247,7 +1321,7 @@ async def test_kurs32_overview_counts_people_once_across_subgroups_and_semesters
     assert detail.exceptions[0].group_name == "Stjernesalen"
 
 
-async def test_kurs32_inactive_history_is_searchable_but_volunteer_registration_is_closed(
+async def test_inactive_history_is_searchable_but_volunteer_registration_is_closed(
     session,
 ):
     from app.domain.courses.repository import CoursesRepository
@@ -1270,7 +1344,7 @@ async def test_kurs32_inactive_history_is_searchable_but_volunteer_registration_
         )
 
 
-async def test_kurs32_skonk_reads_effective_requirements_and_status(session):
+async def test_skonk_reads_effective_requirements_and_status(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1304,7 +1378,7 @@ async def test_kurs32_skonk_reads_effective_requirements_and_status(session):
     assert await required() == {SKJENKE, GRONDAHLS}
 
 
-async def test_kurs32_link_preview_covers_both_courses_exemptions_and_pauses(session):
+async def test_link_preview_covers_both_courses_exemptions_and_pauses(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1332,7 +1406,7 @@ async def test_kurs32_link_preview_covers_both_courses_exemptions_and_pauses(ses
     assert first.equivalents[0].groups == ["Expo"]
 
 
-async def test_kurs32_disabling_shared_requirement_only_changes_one_tree(session):
+async def test_disabling_shared_requirement_only_changes_one_tree(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1390,14 +1464,14 @@ async def test_kurs32_disabling_shared_requirement_only_changes_one_tree(session
     ]
 
 
-async def test_kurs32_parent_leader_and_equivalence_expiry(session):
+async def test_parent_leader_and_equivalence_expiry(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
     kurs = CoursesService(CoursesRepository())
     leader = uuid4()
     for actor in [None, leader]:
-        with pytest.raises(PermissionError):
+        with pytest.raises(CourseRequirementAccessDeniedError):
             await kurs.set_requirement(1, 2, "off", manager=actor)
     await session.execute(
         text(
@@ -1855,7 +1929,7 @@ async def _cover_case(session, *, kitchen=False, visiting=False):
 
 @pytest.mark.parametrize("approver", [STJERNESALEN, GRONDAHLS])
 @pytest.mark.parametrize("kitchen", [False, True])
-async def test_cover18_cross_workplace(session, approver, kitchen) -> None:
+async def test_simultaneous_work_requires_approval_even_after_cover(session, approver, kitchen) -> None:
     service, actor, original, early, late = await _cover_case(session, kitchen=kitchen)
     target = late.places[0 if kitchen else 1].place_id
     await service.set_wishes(KARI, [(late.shift_id, WishAnswer.WANT)], actor)
@@ -1900,7 +1974,7 @@ async def test_cover18_cross_workplace(session, approver, kitchen) -> None:
     assert await action() is None
 
 
-async def test_cover18_ask_supersedes_history_only_for_this_shift(session) -> None:
+async def test_ask_supersedes_history_only_for_this_shift(session) -> None:
     service = _service()
     await _setup_stjernesalen(service)
     actor = Actor(uuid4(), volunteer_id=KARI)
@@ -1928,7 +2002,7 @@ async def test_cover18_ask_supersedes_history_only_for_this_shift(session) -> No
 
 
 @pytest.mark.parametrize("mode", ["extend", "shorten", "move", "boundary", "cancel"])
-async def test_cover18_final_interval_survives_cover(session, mode):
+async def test_final_interval_survives_cover(session, mode):
     service, actor, original, _, late = await _cover_case(session)
     target = late.places[1].place_id
     pid = (await service.place_volunteer(original, KARI, ADMIN)).placement.placement_id
@@ -1959,7 +2033,7 @@ async def test_cover18_final_interval_survives_cover(session, mode):
                 await service.place_volunteer(target, KARI, actor)
 
 
-async def test_cover18_visiting_ask_uses_approved_second_place(session):
+async def test_visiting_ask_uses_approved_second_place(session):
     service, actor, original, _, late = await _cover_case(session, visiting=True)
     await _absent(service, original, KARI)
     await service.place_volunteer(original, OLA, ADMIN)
@@ -1975,7 +2049,7 @@ async def test_cover18_visiting_ask_uses_approved_second_place(session):
 
 
 @pytest.mark.parametrize("prior", [None, WishAnswer.CAN, WishAnswer.WANT])
-async def test_cover18_planning_history_survives_repeated_asks(session, prior):
+async def test_planning_history_survives_repeated_asks(session, prior):
     service = _service()
     await _setup_stjernesalen(service)
     actor = Actor(uuid4(), volunteer_id=KARI)
@@ -1991,7 +2065,7 @@ async def test_cover18_planning_history_survives_repeated_asks(session, prior):
         assert not (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0].previous_wishes
 
 
-async def test_cover18_wrong_occupied_or_stale_target_never_grants_approval(session):
+async def test_wrong_occupied_or_stale_target_never_grants_approval(session):
     service, actor, original, _, late = await _cover_case(session)
     await _absent(service, original, KARI)
     await service.place_volunteer(original, OLA, ADMIN)
@@ -2025,7 +2099,7 @@ async def test_cover18_wrong_occupied_or_stale_target_never_grants_approval(sess
 
 
 @pytest.mark.parametrize("to_evening", [True, False])
-async def test_cover18_move_changes_workplace_and_time(session, to_evening):
+async def test_move_changes_workplace_and_time(session, to_evening):
     service, actor, original, early, late = await _cover_case(session)
     # Move an absent Stjernesalen Placement to Grøndahls, then cover it there.
     # The old Stjernesalen Shift should now be evaluated against the new interval.
@@ -2045,7 +2119,7 @@ async def test_cover18_move_changes_workplace_and_time(session, to_evening):
         await service.place_volunteer(original, KARI, actor)
 
 
-async def test_cover18_approval_does_not_follow_a_revised_interval(session):
+async def test_approval_does_not_follow_a_revised_interval(session):
     service, actor, original, _, late = await _cover_case(session)
     pid = await _absent(service, original, KARI)
     target = await _approval_target(service, late.places[1].place_id)
@@ -2056,7 +2130,7 @@ async def test_cover18_approval_does_not_follow_a_revised_interval(session):
         await service.place_volunteer(target.place_id, KARI, actor)
 
 
-async def test_cover18_returning_holder_closes_the_approved_vacancy(session):
+async def test_returning_holder_closes_the_approved_vacancy(session):
     service, actor, original, _, late = await _cover_case(session)
     await _absent(service, original, KARI)
     await service.place_volunteer(original, OLA, ADMIN)
@@ -2074,7 +2148,7 @@ async def test_cover18_returning_holder_closes_the_approved_vacancy(session):
 
 @pytest.mark.parametrize("prior", [None, WishAnswer.CANNOT, WishAnswer.CAN, WishAnswer.WANT])
 @pytest.mark.parametrize("withdraw", [False, True])
-async def test_cover18_self_take_never_creates_or_revives_a_planning_wish(session, prior, withdraw):
+async def test_self_take_never_creates_or_revives_a_planning_wish(session, prior, withdraw):
     service = _service()
     await _setup_stjernesalen(service)
     actor = Actor(uuid4(), volunteer_id=KARI)
@@ -2102,7 +2176,7 @@ async def test_cover18_self_take_never_creates_or_revives_a_planning_wish(sessio
         """), {"sid": sid}) == prior
 
 
-async def test_cover18_inherited_planning_wish_survives_self_take(session):
+async def test_inherited_planning_wish_survives_self_take(session):
     service = _service()
     await _setup_stjernesalen(service)
     actor = Actor(uuid4(), volunteer_id=KARI)
@@ -2114,7 +2188,7 @@ async def test_cover18_inherited_planning_wish_survives_self_take(session):
     assert (await service.get_week(STJERNESALEN, WEEK, ADMIN)).shifts[0].previous_wishes == [KARI]
 
 
-async def test_cover18_upgrade_distinguishes_legacy_actions_from_planning(session):
+async def test_upgrade_distinguishes_legacy_actions_from_planning(session):
     import runpy
     from pathlib import Path
 
@@ -2162,7 +2236,7 @@ async def test_cover18_upgrade_distinguishes_legacy_actions_from_planning(sessio
     assert shift.previous_wishes == [EVEN, SARA]
 
 
-async def test_cover18_ask_choice_needs_a_current_ask_and_separate_absence_approval(session):
+async def test_ask_choice_needs_a_current_ask_and_separate_absence_approval(session):
     service, actor, original, _, late = await _cover_case(session)
     place = late.places[1].place_id
     planner = await _leader_of(session, GRONDAHLS)
