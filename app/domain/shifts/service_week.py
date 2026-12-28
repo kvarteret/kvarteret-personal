@@ -13,9 +13,12 @@ from app.domain.shifts.errors import (
     ConfirmationRequiredError,
     InvalidInputError,
     NotFoundError,
+    AbsenceApprovalRequiredError,
+    NotPermittedError,
     OverlappingShiftError,
     PlaceTakenError,
     WeekChangedError,
+    WishChangedError,
     WeekPublishedError,
     WeekStartedError,
 )
@@ -27,6 +30,7 @@ from app.domain.shifts.facts import (
 )
 from app.domain.shifts.models import (
     Actor,
+    ApprovalTarget,
     CheckResult,
     PlacementResult,
     Week,
@@ -88,7 +92,7 @@ class WeekPlanningMixin(BoardMixin):
             ),
             override=True,
         )
-        if check.refusals or facts.in_pool(person["id"], shift):
+        if any(not isinstance(r, AbsenceApprovalRequiredError) for r in check.refusals) or facts.in_pool(person["id"], shift):
             return []
         return [{"volunteer_id": person["id"], "name": f"{person['first_name']} {person['last_name']}"}]
 
@@ -109,6 +113,45 @@ class WeekPlanningMixin(BoardMixin):
             await self._mark_unpublished(check.refusals)
         return CheckResult(check.refusals, check.warnings)
 
+    async def approve_simultaneous_work(
+        self, group_id: int, target: ApprovalTarget, volunteer_id: int, actor: Actor
+    ) -> None:
+        """Approve one exception without granting access to either board."""
+        await self._require_leader(actor, group_id)
+        await self._require_enabled(group_id)
+        if actor.auth_user_id is None:
+            raise NotPermittedError()
+        # No preview by number. The caller must already have the receiving Planner's
+        # target details. Missing, mismatched and inaccessible Places look the same.
+        try:
+            place, shift = await self._shift_of_place(target.place_id, lock=True)
+        except NotFoundError:
+            raise NotPermittedError() from None
+        await self.repository.lock_volunteers({volunteer_id})
+        facts = await self._facts(shift, volunteer_id)
+        matches = {
+            a["placement_id"]
+            for a in facts.simultaneous_absences(volunteer_id, shift, whole_shift(shift))
+            if group_id in (shift["group_id"], a["group_id"])
+        }
+        if not matches:
+            raise NotPermittedError()
+        week = await self.repository.lock_week(*_week_of(shift))
+        current = ApprovalTarget(
+            shift["group_id"], facts.tree[shift["group_id"]][1], shift["id"],
+            shift["starts_at"], shift["ends_at"], place["id"], place["position"],
+            PlaceKind(place["place_kind"]), week["version"],
+        )
+        if (
+            current != target or shift["cancelled"] or self._clock() >= shift["ends_at"]
+            or any(p["place_id"] == target.place_id and not p["absent"] for p in facts.placements)
+            or facts.absent_from(volunteer_id, shift["id"])
+        ):
+            raise NotPermittedError()
+        await self._require_enabled(shift["group_id"])
+        for absence_id in matches:
+            await self.repository.approve_absence(absence_id, target.place_id, actor.auth_user_id)
+
     # Placing
 
     async def place_volunteer(
@@ -118,6 +161,8 @@ class WeekPlanningMixin(BoardMixin):
         actor: Actor,
         *,
         override: bool = False,
+        from_suggestion: bool = False,
+        from_ask: bool = False,
         expected_version: int | None = None,
     ) -> PlacementResult:
         _place, shift = await self._shift_of_place(place_id, lock=True)
@@ -130,6 +175,20 @@ class WeekPlanningMixin(BoardMixin):
             raise NotFoundError("Volunteer", volunteer_id)
         await self.repository.lock_volunteers({volunteer_id})
         facts = await self._facts(shift, volunteer_id)
+        if from_ask or from_suggestion:
+            if not by_leader or (from_suggestion and override):
+                raise NotPermittedError()
+            if from_suggestion and facts.simultaneous_absences(volunteer_id, shift, whole_shift(shift)):
+                raise WishChangedError(shift["id"])
+            # Withdrawal locks this same Shift and does not change the Week version.
+            # A manual Ask choice still depends on that Ask when confirming an override.
+            if from_ask or facts.week_state(shift) == WeekState.PUBLISHED:
+                weeks = await self.repository.weeks_of({_week_of(shift)})
+                asked = await self._requests([shift], weeks)
+                if volunteer_id not in asked.get(shift["id"], set()):
+                    raise WishChangedError(shift["id"])
+            elif facts.wish(volunteer_id, shift) not in (WishAnswer.CAN, WishAnswer.WANT):
+                raise WishChangedError(shift["id"])
         placement_facts = facts.placement_facts(
             place_id=place_id, volunteer_id=volunteer_id, by_leader=by_leader, now=self._clock()
         )
@@ -152,7 +211,10 @@ class WeekPlanningMixin(BoardMixin):
         if not by_leader and facts.wish(volunteer_id, shift) is not WishAnswer.WANT:
             # Taking the place yourself replaces an earlier "cannot". Not "want", which in a
             # published week means asking for the shift.
-            await self.repository.set_wish(volunteer_id, shift["id"], WishAnswer.CAN.value)
+            await self.repository.set_wish(
+                volunteer_id, shift["id"], WishAnswer.CAN.value, published=True,
+                prior=facts.wish(volunteer_id, shift),
+            )
         return await self._result(placement_id, check.warnings, version)
 
     async def _remove_absent_holders(
@@ -275,6 +337,10 @@ class WeekPlanningMixin(BoardMixin):
             await self.repository.update_placement(
                 swap["id"], place_id=placement["place_id"], arrives_at=None, leaves_at=None
             )
+        if placement["absent"]:
+            await self.repository.revise_absence(
+                placement_id, target_shift, target_shift["starts_at"], target_shift["ends_at"]
+            )
         # Partial times belong to the old place's shift, so they are cleared.
         await self.repository.update_placement(
             placement_id, place_id=target_place_id, arrives_at=None, leaves_at=None
@@ -310,13 +376,15 @@ class WeekPlanningMixin(BoardMixin):
         )
         # Only the time rules can refuse here; the person is already placed.
         time_refusals = [
-            r for r in check.refusals if isinstance(r, PlaceTakenError | OverlappingShiftError)
+            r for r in check.refusals if isinstance(r, PlaceTakenError | OverlappingShiftError | AbsenceApprovalRequiredError)
         ]
         if time_refusals:
             raise time_refusals[0]
         version = await self._touch_week(
             shift, actor, by_leader=True, expected_version=expected_version
         )
+        if placement["absent"]:
+            await self.repository.revise_absence(placement_id, shift, span.starts_at, span.ends_at)
         await self.repository.update_placement(
             placement_id, arrives_at=arrives_at, leaves_at=leaves_at
         )

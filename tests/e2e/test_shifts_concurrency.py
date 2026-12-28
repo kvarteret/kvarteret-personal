@@ -12,7 +12,9 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import reset_request_session, set_request_session
-from app.domain.shifts.errors import NotFoundError, OverlappingShiftError, ShiftsError, WeekChangedError
+from app.domain.shifts.errors import (
+    NotFoundError, OverlappingShiftError, ShiftsError, WeekChangedError, WishChangedError,
+)
 from app.domain.shifts.models import Actor, GroupSettings
 from app.domain.shifts.repository import ShiftsRepository
 from app.domain.shifts.tables import WishAnswer
@@ -217,8 +219,8 @@ async def test_two_saves_of_the_same_wishes_do_not_deadlock(
     answers = [(s, WishAnswer.CAN) for s in await _in_own_transaction(e2e_engine, _shift_ids)]
     set_wish = ShiftsRepository.set_wish
 
-    async def slowly(self, *args):
-        await set_wish(self, *args)
+    async def slowly(self, *args, **kwargs):
+        await set_wish(self, *args, **kwargs)
         await asyncio.sleep(0.3)
 
     monkeypatch.setattr(ShiftsRepository, "set_wish", slowly)
@@ -265,3 +267,37 @@ async def test_someone_removed_at_the_same_moment_is_not_found(e2e_engine, place
     )
 
     assert isinstance(ended, NotFoundError)
+
+
+@pytest.mark.parametrize("override", [False, True])
+async def test_manual_ask_save_waits_for_withdrawal(e2e_engine, places, override):
+    actor = Actor(uuid4(), volunteer_id=KARI)
+    sid = places["shift"]
+    place = places["skjenker1"]
+
+    async def ask(service):
+        await service.set_wishes(KARI, [(sid, WishAnswer.CAN)], actor)
+        await service.publish_week(STJERNESALEN, WEEK, ADMIN)
+        await service.set_wishes(KARI, [(sid, WishAnswer.WANT)], actor)
+        return await service.get_week(STJERNESALEN, WEEK, ADMIN)
+
+    board = await _in_own_transaction(e2e_engine, ask)
+    assert board.shifts[0].requested_by == [KARI]
+    result = await _while_first_is_open(
+        e2e_engine,
+        lambda s: s.set_wishes(KARI, [(sid, WishAnswer.CANNOT)], actor),
+        lambda s: s.place_volunteer(
+            place, KARI, ADMIN, from_ask=True, override=override, expected_version=board.version
+        ),
+    )
+    assert isinstance(result, WishChangedError)
+    fresh = await _in_own_transaction(e2e_engine, lambda s: s.get_week(STJERNESALEN, WEEK, ADMIN))
+    assert fresh.version == board.version
+    assert not fresh.shifts[0].requested_by and not fresh.shifts[0].previous_wishes
+    assert not fresh.shifts[0].places[1].placements
+
+    # A new decision based on the refreshed board remains a normal manual Placement.
+    placed = await _in_own_transaction(
+        e2e_engine, lambda s: s.place_volunteer(place, KARI, ADMIN, expected_version=fresh.version)
+    )
+    assert placed.placement.volunteer_id == KARI

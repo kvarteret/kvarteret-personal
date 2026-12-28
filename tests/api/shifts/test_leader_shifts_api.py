@@ -16,9 +16,11 @@ from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
     NoApprovedVolunteerOnShiftWarning,
     WeekChangedError,
+    WishChangedError,
 )
 from app.domain.shifts.models import (
     Actor,
+    ApprovalTarget,
     AnswerStatus,
     GroupRef,
     Placement,
@@ -57,7 +59,7 @@ def api():
             name: AsyncMock()
             for name in (
                 "list_manageable_groups", "leader_home_groups", "get_week", "get_pool", "suggest_placements",
-                "publish_week", "place_volunteer", "remove_placement", "set_week_off",
+                "approve_simultaneous_work", "publish_week", "place_volunteer", "remove_placement", "set_week_off",
                 "set_week_note",
             )
         }
@@ -152,7 +154,7 @@ def test_if_match_is_sent_on_and_a_changed_week_is_refused(api):
     # The new version comes back, for the next change.
     assert placed.headers["etag"] == '"6"'
     api.service.place_volunteer.assert_awaited_once_with(
-        31, 7, api.actor, override=True, expected_version=5
+        31, 7, api.actor, override=True, from_suggestion=False, from_ask=False, expected_version=5
     )
     api.service.place_volunteer.side_effect = WeekChangedError(6)
     changed = api.client.post(f"{BASE}/places/31/placements", json=payload, headers=headers)
@@ -162,6 +164,20 @@ def test_if_match_is_sent_on_and_a_changed_week_is_refused(api):
         f"{BASE}/places/31/placements", json=payload, headers={**WRITE, "If-Match": "abc"}
     )
     assert bad.status_code == 422
+
+
+def test_manual_ask_confirmation_keeps_the_ask_precondition(api):
+    api.service.place_volunteer.side_effect = WishChangedError(21)
+    response = api.client.post(
+        f"{BASE}/places/31/placements",
+        json={"volunteer_id": 7, "override": True, "from_ask": True},
+        headers={**WRITE, "If-Match": '"5"'},
+    )
+    assert response.status_code == 409
+    assert response.json() == {"code": "wish_changed", "data": {"shift_id": 21}}
+    api.service.place_volunteer.assert_awaited_once_with(
+        31, 7, api.actor, override=True, from_suggestion=False, from_ask=True, expected_version=5
+    )
 
 
 def test_the_pool_shows_who_is_on_trial(api):
@@ -237,3 +253,21 @@ def test_a_leader_turns_training_shifts_off_for_someone(api):
     call = api.qualifications.set_takes_trainees.await_args.kwargs
     assert call["takes_trainees"] is False
     assert call["actor"].auth_user_id == api.user.auth_user_id
+
+
+def test_absence_exception_is_a_separate_leader_action(api):
+    url = f"{BASE}/groups/2/places/31/absence-approval"
+    body = {"volunteer_id": 10}
+    assert api.client.post(url, json=body, headers=WRITE).status_code == 422
+    body["target"] = {
+        "group_id": 3, "group_name": "Grøndahls", "shift_id": 5,
+        "starts_at": STARTS.isoformat(), "ends_at": ENDS.isoformat(), "place_id": 31,
+        "position": 2, "place_kind": "skjenker", "version": 4,
+    }
+    assert api.client.post(url, json=body, headers=WRITE).json() == {"approved": True}
+    api.service.approve_simultaneous_work.assert_awaited_once_with(
+        2, ApprovalTarget(3, "Grøndahls", 5, STARTS, ENDS, 31, 2, PlaceKind.SKJENKER, 4), 10, api.actor
+    )
+    api.service.place_volunteer.assert_not_awaited()
+    _as(api, _user(UserRole.VOLUNTEER))
+    assert api.client.post(url, json=body, headers=WRITE).status_code == 403

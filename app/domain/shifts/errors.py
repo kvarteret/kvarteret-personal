@@ -60,10 +60,22 @@ class OverlappingShiftError(ShiftsError):
     ``unpublished`` is set for the volunteer when that shift's week is still a draft: they do not
     see the shift in their own list, so the app says why they are blocked."""
 
+    absence: bool = False
+
     def __init__(self, shift_id: int, *, unpublished: bool = False) -> None:
         super().__init__(f"The volunteer is already on shift {shift_id} at that time.")
         self.shift_id = shift_id
         self.unpublished = unpublished
+
+    @classmethod
+    def for_absence(cls, shift_id: int) -> OverlappingShiftError:
+        error = cls(shift_id)
+        error.absence = True
+        return error
+
+
+class AbsenceApprovalRequiredError(ShiftsError):
+    """Leader must explicitly approve this Place. Do not expose the source Shift."""
 
 
 class NotInPoolError(ShiftsError):

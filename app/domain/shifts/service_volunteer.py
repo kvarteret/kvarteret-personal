@@ -11,6 +11,7 @@ from app.domain.shifts.errors import (
     InvalidInputError,
     NotFoundError,
     NotPermittedError,
+    AbsenceApprovalRequiredError,
     OverlappingShiftError,
     PlaceTakenError,
     ShiftCancelledError,
@@ -45,6 +46,7 @@ from app.domain.shifts.models import (
 from app.domain.shifts.repository import Row
 from app.domain.shifts.rules import (
     CONFIRMABLE,
+    Check,
     check_placement,
     week_bounds,
     week_start,
@@ -109,15 +111,11 @@ class VolunteerMixin(ShiftsServiceBase):
             requested = volunteer_id in asked.get(shift["id"], set())
             # One row per place kind on the shift, with the first free place to take.
             for kind, place_ids in self._free_by_kind(facts, shift).items():
-                check = check_placement(
-                    facts.placement_facts(
-                        place_id=place_ids[0], volunteer_id=volunteer_id, by_leader=False, now=now
-                    )
-                )
+                choice, check = self._free_choice(facts, place_ids, volunteer_id, now)
                 await self._mark_unpublished(check.refusals, draft_shifts)
                 free.append(
                     FreePlace(
-                        place_ids[0],
+                        choice,
                         kind,
                         shift["id"],
                         shift["group_id"],
@@ -319,6 +317,7 @@ class VolunteerMixin(ShiftsServiceBase):
                     raise NotPermittedError("The helper Placement is not published.")
         if self._clock() >= shift["ends_at"]:
             raise ShiftEndedError()
+        await self.repository.lock_volunteers({placement["volunteer_id"]})
         if placement["absent"] and not absent:
             await self._require_still_free(placement, shift, actor)
         version = await self._touch_week(
@@ -328,6 +327,7 @@ class VolunteerMixin(ShiftsServiceBase):
             by_leader=actor.volunteer_id != placement["volunteer_id"],
             expected_version=expected_version,
         )
+        await self.repository.record_absence(placement, shift, absent)
         if absent:
             await self._close_request(placement["volunteer_id"], shift)
         await self.repository.update_placement(
@@ -339,7 +339,6 @@ class VolunteerMixin(ShiftsServiceBase):
         """Refuses when someone has the place now, or the volunteer is on another shift at the
         same time. Nothing else is checked: they already had the place."""
         volunteer_id = placement["volunteer_id"]
-        await self.repository.lock_volunteers({volunteer_id})
         facts = await self._facts(shift, volunteer_id)
         check = check_placement(
             facts.placement_facts(
@@ -354,7 +353,7 @@ class VolunteerMixin(ShiftsServiceBase):
             override=True,
         )
         clashes = [
-            r for r in check.refusals if isinstance(r, PlaceTakenError | OverlappingShiftError)
+            r for r in check.refusals if isinstance(r, PlaceTakenError | OverlappingShiftError | AbsenceApprovalRequiredError)
         ]
         if not clashes:
             return
@@ -367,9 +366,24 @@ class VolunteerMixin(ShiftsServiceBase):
         weeks = await self.repository.weeks_of({_week_of(shift)})
         asked = await self._requests([shift], weeks)
         if volunteer_id in asked.get(shift["id"], set()):
-            await self.repository.set_wish(volunteer_id, shift["id"], WishAnswer.CAN.value)
+            await self.repository.set_wish(volunteer_id, shift["id"], WishAnswer.CAN.value, published=True)
 
     # Wishes and weeks
+
+    @classmethod
+    def _free_choice(cls, facts: Facts, ids: list[int], volunteer_id: int, now: datetime) -> tuple[int, Check]:
+        """One Ledige row per kind. Only some Places may have an applicable approval."""
+        first = None
+        for place_id in ids:
+            check = check_placement(facts.placement_facts(
+                place_id=place_id, volunteer_id=volunteer_id, by_leader=False, now=now
+            ))
+            if cls._ask_refusal(check.refusals) is None:
+                return place_id, check
+            if first is None:
+                first = place_id, check
+        assert first is not None
+        return first
 
     async def _require_ask(
         self, facts: Facts, volunteer_id: int, shift: Row, now: datetime
@@ -377,11 +391,7 @@ class VolunteerMixin(ShiftsServiceBase):
         # An Ask is for the shift. Any free kind a leader can approve is enough.
         refusal: ShiftsError | None = PlaceTakenError()
         for ids in self._free_by_kind(facts, shift).values():
-            check = check_placement(
-                facts.placement_facts(
-                    place_id=ids[0], volunteer_id=volunteer_id, by_leader=False, now=now
-                )
-            )
+            _, check = self._free_choice(facts, ids, volunteer_id, now)
             refusal = self._ask_refusal(check.refusals)
             if refusal is None:
                 return
@@ -503,7 +513,10 @@ class VolunteerMixin(ShiftsServiceBase):
                 raise ShiftStartedError()
             pending.append((shift_id, answer))
         for shift_id, answer in pending:
-            await self.repository.set_wish(volunteer_id, shift_id, answer.value)
+            await self.repository.set_wish(
+                volunteer_id, shift_id, answer.value, published=shift_id in published,
+                prior=facts.wish(volunteer_id, shifts[shift_id]) if facts and shift_id in published else None,
+            )
 
     async def set_weekday_wish(
         self, volunteer_id: int, weekday: int, answer: WishAnswer, actor: Actor

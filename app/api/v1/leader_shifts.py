@@ -50,6 +50,7 @@ from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import InvalidInputError, NotFoundError, NotPermittedError
 from app.domain.shifts.models import (
     Actor,
+    ApprovalTarget,
     AnswerStatus,
     GroupSettings,
     PlacementView,
@@ -184,6 +185,7 @@ class ShiftViewOut(_Out):
     warnings: list[ShiftsWarningBody]
     # Volunteers who asked for the shift after the week was published and are not on it.
     requested_by: list[int]
+    previous_wishes: list[int]
 
 
 class WeekOut(_Out):
@@ -232,6 +234,7 @@ def _shift_view(s: ShiftView) -> ShiftViewOut:
         wish_counts=WishCountsOut.model_validate(s.wish_counts),
         warnings=warning_bodies(s.warnings),
         requested_by=s.requested_by,
+        previous_wishes=s.previous_wishes,
     )
 
 
@@ -439,7 +442,43 @@ async def copy_week(
 # Placing
 
 
+class ApprovalTargetIn(_In):
+    group_id: int
+    group_name: str
+    shift_id: int
+    starts_at: datetime
+    ends_at: datetime
+    place_id: int
+    position: int
+    place_kind: PlaceKind
+    version: int
+
+
+class AbsenceApprovalIn(_In):
+    volunteer_id: int
+    target: ApprovalTargetIn
+
+
+@router.post(
+    "/groups/{group_id}/places/{place_id}/absence-approval",
+    operation_id="approveSimultaneousWork",
+    responses=_ERRORS,
+)
+async def approve_simultaneous_work(
+    actor: Leader, service: Service, group_id: int, place_id: int, payload: AbsenceApprovalIn
+) -> dict[str, bool]:
+    if payload.target.place_id != place_id:
+        raise InvalidInputError("place_id", "must match the selected Place")
+    await service.approve_simultaneous_work(
+        group_id, ApprovalTarget(**payload.target.model_dump()), payload.volunteer_id, actor
+    )
+    return {"approved": True}
+
+
 class PlaceIn(_In):
+    # A Planner who chose a current Ask requires it to remain active at save.
+    from_ask: bool = False
+    from_suggestion: bool = False
     volunteer_id: int
     # The leader confirms the red warnings that may be confirmed.
     override: bool = False
@@ -494,6 +533,8 @@ async def place(
         place_id,
         payload.volunteer_id,
         actor,
+        from_suggestion=payload.from_suggestion,
+        from_ask=payload.from_ask,
         override=payload.override,
         expected_version=_version(if_match),
     )

@@ -216,6 +216,9 @@ shift_wishes = Table(
     ),
     _volunteer_id(primary_key=True),
     Column("answer", Text, nullable=True),
+    Column("planning_answer", Text),
+    Column("planning_captured", Boolean, nullable=False, server_default=false()),
+    Column("ask_withdrawn", Boolean, nullable=False, server_default=false()),
     Column("inherit", Boolean, nullable=False, server_default=false()),
     Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     CheckConstraint(_one_of("answer", WishAnswer), name="shift_wishes_answer_valid"),
@@ -260,4 +263,28 @@ shift_closed_periods = Table(
     Column("label", Text, nullable=False),
     _created_at(),
     CheckConstraint("ends_on >= starts_on", name="shift_closed_periods_dates_ordered"),
+)
+
+
+# A replacement deletes the Placement. Keep only what the overlap rule needs.
+shift_absences = Table(
+    "shift_absences",
+    public_metadata,
+    Column("placement_id", BigInteger, primary_key=True, autoincrement=False),
+    _volunteer_id(),
+    _group_id(),
+    Column("shift_id", BigInteger, ForeignKey("public.shifts.id", ondelete="CASCADE"), nullable=False),
+    Column("starts_at", DateTime(timezone=True), nullable=False),
+    Column("ends_at", DateTime(timezone=True), nullable=False),
+    Index("shift_absences_volunteer_idx", "volunteer_id", "ends_at"),
+)
+
+shift_absence_approvals = Table(
+    "shift_absence_approvals",
+    public_metadata,
+    Column("absence_id", BigInteger, ForeignKey("public.shift_absences.placement_id", ondelete="CASCADE"), primary_key=True),
+    Column("place_id", BigInteger, ForeignKey("public.shift_places.id", ondelete="CASCADE"), primary_key=True),
+    Column("placement_id", BigInteger, ForeignKey("public.shift_placements.id", ondelete="CASCADE")),
+    Column("approved_by", UUID(as_uuid=True), nullable=False),
+    _created_at(),
 )
