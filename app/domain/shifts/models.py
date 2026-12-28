@@ -242,6 +242,7 @@ class TrainingRole(StrEnum):
 class TrainingPartner:
     name: str
     place_kind: PlaceKind
+    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +269,19 @@ class OwnPlacement:
     leaves_at: datetime | None
     absent: bool
     training: OwnTraining | None = None
+    teammates: tuple[str, ...] | None = None
+    # Internal evidence from the same published roster read. Never part of OwnPlacementOut.
+    teammate_ids: tuple[int, ...] = field(default=(), repr=False)
+    teammate_departures: tuple[tuple[int, datetime], ...] = field(default=(), repr=False)
+
+    @property
+    def teammate_ends_at(self) -> tuple[datetime | None, ...] | None:
+        """Match the opt-in names by position, disclosing only earlier roster expiries."""
+        if not self.teammates or not self.teammate_departures:
+            return None
+        own_end = self.leaves_at or self.ends_at
+        early = {pid: end for pid, end in self.teammate_departures if end < own_end}
+        return tuple(early.get(pid) for pid in self.teammate_ids) if early else None
 
 
 @dataclass(frozen=True, slots=True)

@@ -1021,3 +1021,27 @@ async def set_takes_trainees(
             actor=_qualification_actor(actor),
         )
     return QualificationOut.model_validate(saved)
+
+
+class HelperSearchIn(_In):
+    name: str = Field(min_length=1, max_length=200)
+
+
+class HelperOut(_Out):
+    volunteer_id: int
+    name: str
+
+
+@router.post(
+    "/places/{place_id}/helpers",
+    operation_id="findShiftHelper",
+    responses=_ERRORS,
+)
+async def find_helper(
+    actor: Leader, service: Service, place_id: int, payload: HelperSearchIn
+) -> list[HelperOut]:
+    """Find one outside-Pool Volunteer without putting the name in the URL."""
+    return [
+        HelperOut.model_validate(person)
+        for person in await service.find_helper(place_id, payload.name, actor)
+    ]

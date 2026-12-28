@@ -13,13 +13,13 @@ from uuid import UUID
 from sqlalchemy import and_, case, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from app.db.repository import SqlAlchemyRepository
 from app.domain.admin_accounts.tables import group_admin_memberships, user_accounts
 from app.shared.course_requirements import requirement_source
 from app.domain.courses.tables import course_equivalences, course_completions, courses, group_course_requirements
 from app.domain.groups.tables import groups
 from app.domain.qualifications.tables import volunteer_qualifications
 from app.domain.role_assignments.tables import role_assignments
+from app.domain.shifts.queries import PLACEMENT_FROM, ShiftsQueries
 from app.domain.shifts.tables import (
     shift_closed_periods,
     shift_group_settings,
@@ -63,12 +63,9 @@ _PLACEMENT_COLUMNS = (
     shift_places.c.shift_id,
     shift_places.c.place_kind,
 )
-_PLACEMENT_FROM = shift_placements.join(
-    shift_places, shift_places.c.id == shift_placements.c.place_id
-)
 
 
-class ShiftsRepository(SqlAlchemyRepository):
+class ShiftsRepository(ShiftsQueries):
     # Groups and access
 
     async def group_tree(self) -> dict[int, tuple[int | None, str]]:
@@ -321,7 +318,7 @@ class ShiftsRepository(SqlAlchemyRepository):
     async def placement(self, placement_id: int) -> Row | None:
         return await self.fetch_first_mapping(
             select(*_PLACEMENT_COLUMNS)
-            .select_from(_PLACEMENT_FROM)
+            .select_from(PLACEMENT_FROM)
             .where(shift_placements.c.id == placement_id)
         )
 
@@ -335,7 +332,7 @@ class ShiftsRepository(SqlAlchemyRepository):
                 volunteer_records.c.last_name,
             )
             .select_from(
-                _PLACEMENT_FROM.join(
+                PLACEMENT_FROM.join(
                     volunteer_records, volunteer_records.c.id == shift_placements.c.volunteer_id
                 )
             )
@@ -360,7 +357,7 @@ class ShiftsRepository(SqlAlchemyRepository):
                 shift_venues.c.name.label("venue"),
             )
             .select_from(
-                _PLACEMENT_FROM.join(shifts, shifts.c.id == shift_places.c.shift_id).join(
+                PLACEMENT_FROM.join(shifts, shifts.c.id == shift_places.c.shift_id).join(
                     shift_venues, shift_venues.c.id == shifts.c.venue_id
                 )
             )
