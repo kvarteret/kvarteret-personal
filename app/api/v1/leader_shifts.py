@@ -24,7 +24,7 @@ from datetime import date, datetime, time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from app.api.v1.volunteer_shifts import (
     MAX_TEXT,
@@ -748,7 +748,7 @@ class GroupSettingsBody(_Out):
     training_shifts_needed: int = 3
 
 
-class TemplateBody(_Out):
+class TemplateFields(BaseModel):
     template_id: int | None = None
     venue_id: int
     title: str = Field(min_length=1, max_length=100)
@@ -757,6 +757,21 @@ class TemplateBody(_Out):
     end_time: time
     active: bool = True
     places: list[PlaceKind]
+
+
+class TemplateBody(TemplateFields, _In):
+    @model_validator(mode="before")
+    @classmethod
+    def accept_returned_template(cls, data: object) -> object:
+        # Older editors send the complete list item back on save.
+        if isinstance(data, dict) and {"template_id", "shift_number", "number_override"} <= data.keys():
+            return {k: v for k, v in data.items() if k not in {"shift_number", "number_override"}}
+        return data
+
+
+class TemplateOut(TemplateFields, _Out):
+    shift_number: int | None
+    number_override: int | None
 
 
 class ClosedPeriodIn(_In):
@@ -791,9 +806,11 @@ class GenerateOut(_Out):
     blocked: list[GeneratedShiftOut]
 
 
-def _template(t: Template) -> TemplateBody:
-    return TemplateBody(
+def _template(t: Template) -> TemplateOut:
+    return TemplateOut(
         template_id=t.template_id,
+        shift_number=t.shift_number,
+        number_override=t.number_override,
         venue_id=t.venue_id,
         title=t.title,
         weekday=t.weekday,
@@ -834,17 +851,39 @@ async def save_settings(
 
 @router.get(
     "/groups/{group_id}/templates",
-    response_model=list[TemplateBody],
+    response_model=list[TemplateOut],
     operation_id="listShiftTemplates",
     responses=_ERRORS,
 )
-async def list_templates(actor: Leader, service: Service, group_id: int) -> list[TemplateBody]:
+async def list_templates(actor: Leader, service: Service, group_id: int) -> list[TemplateOut]:
     return [_template(t) for t in await service.list_templates(group_id, actor)]
+
+
+class NumberTemplateIn(_In):
+    expected_weekday: int = Field(ge=0, le=6, strict=True)
+    number: int | None = Field(ge=1, le=32767, strict=True)
+    expected: int | None = Field(ge=1, le=32767, strict=True)
+
+
+@router.put(
+    "/groups/{group_id}/templates/{template_id}/number",
+    response_model=list[TemplateOut],
+    operation_id="numberShiftTemplate",
+    responses=_ERRORS,
+)
+async def number_template(
+    actor: Leader, service: Service, group_id: int, template_id: int, payload: NumberTemplateIn
+) -> list[TemplateOut]:
+    """Set the recurring number for future generation. Null restores automatic numbering."""
+    rows = await service.number_template(
+        group_id, template_id, payload.number, payload.expected, payload.expected_weekday, actor
+    )
+    return [_template(t) for t in rows]
 
 
 async def _save_template(
     service: ShiftsService, actor: Actor, group_id: int, template_id: int | None, body: TemplateBody
-) -> TemplateBody:
+) -> TemplateOut:
     saved = await service.save_template(
         Template(
             template_id,
@@ -865,25 +904,25 @@ async def _save_template(
 @router.post(
     "/groups/{group_id}/templates",
     status_code=status.HTTP_201_CREATED,
-    response_model=TemplateBody,
+    response_model=TemplateOut,
     operation_id="createShiftTemplate",
     responses=_ERRORS,
 )
 async def create_template(
     actor: Leader, service: Service, group_id: int, payload: TemplateBody
-) -> TemplateBody:
+) -> TemplateOut:
     return await _save_template(service, actor, group_id, None, payload)
 
 
 @router.put(
     "/groups/{group_id}/templates/{template_id}",
-    response_model=TemplateBody,
+    response_model=TemplateOut,
     operation_id="saveShiftTemplate",
     responses=_ERRORS,
 )
 async def save_template(
     actor: Leader, service: Service, group_id: int, template_id: int, payload: TemplateBody
-) -> TemplateBody:
+) -> TemplateOut:
     """Changes the pattern for shifts generated from now on; shifts already made stay."""
     return await _save_template(service, actor, group_id, template_id, payload)
 

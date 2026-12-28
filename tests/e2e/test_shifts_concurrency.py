@@ -301,3 +301,50 @@ async def test_manual_ask_save_waits_for_withdrawal(e2e_engine, places, override
         e2e_engine, lambda s: s.place_volunteer(place, KARI, ADMIN, expected_version=fresh.version)
     )
     assert placed.placement.volunteer_id == KARI
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_generation_waits_for_closed_period_change(e2e_engine, places, dry_run, reopen):
+    bar = STJERNESALEN
+    day = date(2027, 1, 29)
+    generator_pid = asyncio.get_running_loop().create_future()
+
+    async def close(service):
+        return await service.add_closed_period(bar, day, day, "Closed", ADMIN)
+
+    if reopen:
+        period = await _in_own_transaction(e2e_engine, close)
+
+    async def generate(service):
+        generator_pid.set_result(await service.repository.session.scalar(text("SELECT pg_backend_pid()")))
+        return await service.generate_shifts(bar, day, day, ADMIN, dry_run=dry_run)
+
+    async def change_period(service):
+        if reopen:
+            await service.remove_closed_period(bar, period.period_id, ADMIN)
+        else:
+            await close(service)
+
+        pending = tasks.create_task(_in_own_transaction(e2e_engine, generate))
+        # Commit only after PostgreSQL confirms the generator is waiting on this transaction.
+        blocked = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))")
+        async with asyncio.timeout(5):
+            pid = await generator_pid
+            while not await service.repository.session.scalar(blocked, {"pid": pid}):
+                assert not pending.done(), "Generation did not wait for the Bar lock"
+                await asyncio.sleep(0.01)
+        return pending
+
+    async with asyncio.TaskGroup() as tasks:
+        pending = await _in_own_transaction(e2e_engine, change_period)
+
+    result = pending.result()
+    assert len(result.blocked) == (0 if reopen else 1)
+    assert len(result.created) == (1 if reopen else 0)
+
+    async def verify(service):
+        week = await service.get_week(bar, date(2027, 1, 25), ADMIN)
+        assert len(week.shifts) == (1 if reopen and not dry_run else 0)
+
+    await _in_own_transaction(e2e_engine, verify)

@@ -239,6 +239,14 @@ name in the JSON field `name`. A unique eligible match outside the Pool returns
 only `volunteer_id` and `name`. Confirmation uses the existing Placement write
 and rechecks the rules. The helper stays outside the Pool.
 
+For recurring Shift numbers, `actions/numbers.ts` uses
+`PUT /api/v1/shifts/groups/{group_id}/templates/{template_id}/number`.
+Send `expected_weekday` (Monday is 0), `expected` (the last `number_override`,
+including null) and `number` (1–32767 or null for automatic numbering).
+Refresh on a stale weekday or override. Use the returned template list for
+the schedule. The change applies to future generation. Migrate Personal and
+deploy this route before enabling the editor.
+
 In `app/api/v1/volunteer_shifts.py`, the mobile Placements read accepts
 `include_teammates=true` for same-Shift names and expiry times on published
 Placements. Clients using this option must honour early departures and discard

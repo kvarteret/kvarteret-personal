@@ -218,6 +218,7 @@ class CheckOut(_Out):
 
 
 class WishItemOut(_Out):
+    shift_number: int | None = None
     shift_id: int
     group_id: int
     title: str

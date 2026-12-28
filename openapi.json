@@ -2848,6 +2848,50 @@
         "title": "NowPlayingStateResponse",
         "type": "object"
       },
+      "NumberTemplateIn": {
+        "additionalProperties": false,
+        "properties": {
+          "expected": {
+            "anyOf": [
+              {
+                "maximum": 32767.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected"
+          },
+          "expected_weekday": {
+            "maximum": 6.0,
+            "minimum": 0.0,
+            "title": "Expected Weekday",
+            "type": "integer"
+          },
+          "number": {
+            "anyOf": [
+              {
+                "maximum": 32767.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          }
+        },
+        "required": [
+          "expected_weekday",
+          "number",
+          "expected"
+        ],
+        "title": "NumberTemplateIn",
+        "type": "object"
+      },
       "OwnPlacementOut": {
         "additionalProperties": false,
         "properties": {
@@ -3757,6 +3801,94 @@
         "title": "TemplateBody",
         "type": "object"
       },
+      "TemplateOut": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "default": true,
+            "title": "Active",
+            "type": "boolean"
+          },
+          "end_time": {
+            "format": "time",
+            "title": "End Time",
+            "type": "string"
+          },
+          "number_override": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number Override"
+          },
+          "places": {
+            "items": {
+              "$ref": "#/components/schemas/PlaceKind"
+            },
+            "title": "Places",
+            "type": "array"
+          },
+          "shift_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shift Number"
+          },
+          "start_time": {
+            "format": "time",
+            "title": "Start Time",
+            "type": "string"
+          },
+          "template_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Template Id"
+          },
+          "title": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          },
+          "venue_id": {
+            "title": "Venue Id",
+            "type": "integer"
+          },
+          "weekday": {
+            "maximum": 6.0,
+            "minimum": 0.0,
+            "title": "Weekday",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "venue_id",
+          "title",
+          "weekday",
+          "start_time",
+          "end_time",
+          "places",
+          "shift_number",
+          "number_override"
+        ],
+        "title": "TemplateOut",
+        "type": "object"
+      },
       "TimesIn": {
         "additionalProperties": false,
         "properties": {
@@ -4171,6 +4303,17 @@
           "shift_id": {
             "title": "Shift Id",
             "type": "integer"
+          },
+          "shift_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shift Number"
           },
           "starts_at": {
             "format": "date-time",
@@ -7591,7 +7734,7 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/TemplateBody"
+                    "$ref": "#/components/schemas/TemplateOut"
                   },
                   "title": "Response Listshifttemplates",
                   "type": "array"
@@ -7677,7 +7820,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateBody"
+                  "$ref": "#/components/schemas/TemplateOut"
                 }
               }
             },
@@ -7772,7 +7915,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TemplateBody"
+                  "$ref": "#/components/schemas/TemplateOut"
                 }
               }
             },
@@ -7823,6 +7966,105 @@
           }
         },
         "summary": "Save Template",
+        "tags": [
+          "shifts"
+        ]
+      }
+    },
+    "/api/v1/shifts/groups/{group_id}/templates/{template_id}/number": {
+      "put": {
+        "description": "Set the recurring number for future generation. Null restores automatic numbering.",
+        "operationId": "numberShiftTemplate",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "title": "Group Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "template_id",
+            "required": true,
+            "schema": {
+              "title": "Template Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NumberTemplateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TemplateOut"
+                  },
+                  "title": "Response Numbershifttemplate",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "No Personal session."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "Not permitted, or the group is not enabled."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "Not found, or not visible to the caller."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "A rule refuses this; the code says which."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftsErrorBody"
+                }
+              }
+            },
+            "description": "A value is wrong; data.field says which."
+          }
+        },
+        "summary": "Number Template",
         "tags": [
           "shifts"
         ]

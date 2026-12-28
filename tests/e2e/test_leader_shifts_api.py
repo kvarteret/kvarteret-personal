@@ -151,3 +151,23 @@ async def test_a_time_without_a_time_zone_is_a_wrong_value(places, client) -> No
 
     assert refused.status_code == 422
     assert allowed.status_code == 200
+
+
+async def test_leader_numbers_future_shifts_only(places, client) -> None:
+    path = f"{BASE}/groups/{STJERNESALEN}/templates"
+    template = (await client.get(path)).json()[0]
+    assert template["shift_number"] == 1 and template["number_override"] is None
+    url = f"{path}/{template['template_id']}/number"
+    for extra in ({}, {"expected_weekday": -1}, {"expected_weekday": 7}, {"expected_weekday": True}):
+        invalid = {"number": 2, "expected": None, **extra}
+        assert (await client.put(url, headers=WRITE, json=invalid)).status_code == 422
+    change = {"number": 2, "expected": None, "expected_weekday": template["weekday"]}
+    assert (await client.put(url, json=change)).status_code == 403
+    response = await client.put(url, headers=WRITE, json=change)
+    assert response.status_code == 200
+    row = response.json()[0]
+    assert row["shift_number"] == row["number_override"] == 2
+    saved = await client.put(f"{path}/{row['template_id']}", headers=WRITE, json=template)
+    assert saved.json()["number_override"] == 2
+    reset = await client.put(url, headers=WRITE, json={**change, "number": None, "expected": 2})
+    assert reset.json()[0]["shift_number"] == 1
