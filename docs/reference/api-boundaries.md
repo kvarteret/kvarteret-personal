@@ -221,6 +221,19 @@ group or a group above it. Errors and warnings are codes with data, as in the
 volunteer API. Personal redirects `/skiftlista` to the website's page after
 login (`WEBSITE_BASE_URL`).
 
+Under `/api/v1/shifts`, the Website's `actions/board.ts` uses two distinct writes
+in `app/api/v1/leader_shifts.py`.
+
+- `POST /groups/{group_id}/places/{place_id}/absence-approval` sends
+  `volunteer_id` and the original `target` from the refusal. Keep its Group ID
+  and name, Shift ID, start, end, Place ID, position, kind and version together.
+  Approval permits that simultaneous work. It neither fills the Place nor
+  approves a different interval.
+- `POST /places/{place_id}/placements` sends `volunteer_id`. Set `from_ask`
+  for a selected Ask and `from_suggestion` for a suggestion. The server
+  rechecks the choice. A suggestion cannot use `override`. Refresh after a
+  stale choice. Deploy support for these fields before clients send them.
+
 The leader route `POST /api/v1/shifts/places/{place_id}/helpers` takes a full
 name in the JSON field `name`. A unique eligible match outside the Pool returns
 only `volunteer_id` and `name`. Confirmation uses the existing Placement write
