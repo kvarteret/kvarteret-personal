@@ -11,6 +11,10 @@ import pytest_asyncio
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.courses.errors import (
+    CourseRequirementAccessDeniedError,
+    InvalidCourseRequirementModeError,
+)
 from app.db.session import reset_request_session, set_request_session
 from app.domain.qualifications.tables import PlaceKind, QualificationStatus
 from app.domain.shifts.errors import (
@@ -334,9 +338,7 @@ async def test_both_arriving_at_21_gives_nobody_on_the_shift(session) -> None:
     ) in result.warnings
 
 
-async def test_a_shift_elsewhere_at_the_same_time_is_refused(session) -> None:
-    service = _service()
-    await _setup_stjernesalen(service)
+async def _setup_grondahls(service: ShiftsService) -> None:
     await service.save_group_settings(GroupSettings(GRONDAHLS, True, SKJENKE), ADMIN)
     await service.save_template(
         Template(None, GRONDAHLS, 1, "Kveld", 4, time(22), time(2), True,
@@ -344,6 +346,12 @@ async def test_a_shift_elsewhere_at_the_same_time_is_refused(session) -> None:
         ADMIN,
     )
     await service.generate_shifts(GRONDAHLS, WEEK, FRIDAY, ADMIN)
+
+
+async def test_a_shift_elsewhere_at_the_same_time_is_refused(session) -> None:
+    service = _service()
+    await _setup_stjernesalen(service)
+    await _setup_grondahls(service)
     places = await _places(service)
     await service.place_volunteer(places["skjenker1"], OLA, ADMIN)
     grondahls = await service.get_week(GRONDAHLS, WEEK, ADMIN)
@@ -1118,7 +1126,7 @@ async def test_the_pool_says_what_is_approved_in_a_group_above(session) -> None:
     assert above[OLA] == above[SARA] == []
 
 
-async def test_kurs32_pause_preserves_history_and_stops_registration_and_block(session):
+async def test_pause_preserves_history_and_stops_registration_and_block(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService, InvalidCourseCompletionError
 
@@ -1137,7 +1145,20 @@ async def test_kurs32_pause_preserves_history_and_stops_registration_and_block(s
     assert len(await kurs.list_courses()) == 1
 
 
-async def test_kurs32_inherited_requirement_can_be_waived_only_in_scope(session):
+async def test_invalid_requirement_mode_identifies_course_and_group(session):
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    courses = CoursesService(CoursesRepository())
+    with pytest.raises(InvalidCourseRequirementModeError) as caught:
+        await courses.set_requirement(1, STJERNESALEN, "invalid", manager=None, admin=True)
+
+    assert caught.value.course_id == 1
+    assert caught.value.group_id == STJERNESALEN
+    assert caught.value.mode == "invalid"
+
+
+async def test_inherited_requirement_can_be_waived_only_in_scope(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1150,8 +1171,10 @@ async def test_kurs32_inherited_requirement_can_be_waived_only_in_scope(session)
         {"id": leader},
     )
     for target in (SKJENKE, GRONDAHLS):
-        with pytest.raises(PermissionError):
+        with pytest.raises(CourseRequirementAccessDeniedError) as caught:
             await kurs.set_requirement(1, target, "off", manager=leader)
+        assert caught.value.course_id == 1
+        assert caught.value.group_id == target
     service = _service()
     await _setup_stjernesalen(service)
     await kurs.set_requirement(1, STJERNESALEN, "off", manager=leader)
@@ -1165,7 +1188,58 @@ async def test_kurs32_inherited_requirement_can_be_waived_only_in_scope(session)
         await service.place_volunteer(place, SARA, ADMIN)
 
 
-async def test_kurs32_equivalent_courses_satisfy_both_requirements_without_copying(
+async def test_suggestions_respect_inherited_courses_and_local_exemptions(session) -> None:
+    from app.domain.courses.repository import CoursesRepository
+    from app.domain.courses.service import CoursesService
+
+    service = _service()
+    courses = CoursesService(CoursesRepository())
+    await _setup_stjernesalen(service)
+    await _setup_grondahls(service)
+    for group, volunteer in [(STJERNESALEN, KARI), (GRONDAHLS, OLA)]:
+        shift = (await service.get_week(group, WEEK, ADMIN)).shifts[0]
+        actor = Actor(uuid4(), volunteer_id=volunteer)
+        await service.set_wishes(volunteer, [(shift.shift_id, WishAnswer.WANT)], actor)
+
+    async def suggested(group: int) -> list[int]:
+        suggestions = await service.suggest_placements(group, WEEK, ADMIN)
+        week = await service.get_week(group, WEEK, ADMIN)
+        assert all(not place.placements for shift in week.shifts for place in shift.places)
+        return [s.volunteer_id for s in suggestions]
+
+    assert await suggested(STJERNESALEN) == [KARI]
+    assert await suggested(GRONDAHLS) == [OLA]
+
+    await session.execute(
+        text("INSERT INTO public.courses (id, name) VALUES (2, 'HMS'), (3, 'Digital')")
+    )
+    await courses.set_requirement(2, SKJENKE, "on", manager=None, admin=True)
+    assert await suggested(STJERNESALEN) == []
+    await courses.set_requirement(2, STJERNESALEN, "off", manager=None, admin=True)
+    assert await suggested(STJERNESALEN) == [KARI]
+    assert await suggested(GRONDAHLS) == []
+    await courses.set_requirement(2, STJERNESALEN, "inherit", manager=None, admin=True)
+    assert await suggested(STJERNESALEN) == []
+
+    # For spring 2027, spring 2025 has expired and autumn 2025 still counts.
+    await courses.set_equivalence(2, 3, True)
+
+    async def complete_both(term: int) -> None:
+        await courses.create_course_completion(course_id=2, volunteer_id=OLA, year=2025, term=term)
+        await courses.create_course_completion(course_id=3, volunteer_id=KARI, year=2025, term=term)
+
+    await complete_both(1)
+    assert await suggested(GRONDAHLS) == []
+    assert await suggested(STJERNESALEN) == []
+    await complete_both(2)
+    assert await suggested(GRONDAHLS) == [OLA]
+    assert await suggested(STJERNESALEN) == [KARI]
+
+    await courses.set_equivalence(2, 3, False)
+    assert await suggested(STJERNESALEN) == []
+
+
+async def test_equivalent_courses_satisfy_both_requirements_without_copying(
     session,
 ):
     from app.domain.courses.repository import CoursesRepository
@@ -1200,7 +1274,7 @@ async def test_kurs32_equivalent_courses_satisfy_both_requirements_without_copyi
         )
 
 
-async def test_kurs32_overview_counts_people_once_across_subgroups_and_semesters(
+async def test_overview_counts_people_once_across_subgroups_and_semesters(
     session,
 ):
     from app.domain.courses.repository import CoursesRepository
@@ -1229,7 +1303,7 @@ async def test_kurs32_overview_counts_people_once_across_subgroups_and_semesters
     assert detail.exceptions[0].group_name == "Stjernesalen"
 
 
-async def test_kurs32_inactive_history_is_searchable_but_volunteer_registration_is_closed(
+async def test_inactive_history_is_searchable_but_volunteer_registration_is_closed(
     session,
 ):
     from app.domain.courses.repository import CoursesRepository
@@ -1252,7 +1326,7 @@ async def test_kurs32_inactive_history_is_searchable_but_volunteer_registration_
         )
 
 
-async def test_kurs32_skonk_reads_effective_requirements_and_status(session):
+async def test_skonk_reads_effective_requirements_and_status(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1286,7 +1360,7 @@ async def test_kurs32_skonk_reads_effective_requirements_and_status(session):
     assert await required() == {SKJENKE, GRONDAHLS}
 
 
-async def test_kurs32_link_preview_covers_both_courses_exemptions_and_pauses(session):
+async def test_link_preview_covers_both_courses_exemptions_and_pauses(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1314,7 +1388,7 @@ async def test_kurs32_link_preview_covers_both_courses_exemptions_and_pauses(ses
     assert first.equivalents[0].groups == ["Expo"]
 
 
-async def test_kurs32_disabling_shared_requirement_only_changes_one_tree(session):
+async def test_disabling_shared_requirement_only_changes_one_tree(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
@@ -1372,14 +1446,14 @@ async def test_kurs32_disabling_shared_requirement_only_changes_one_tree(session
     ]
 
 
-async def test_kurs32_parent_leader_and_equivalence_expiry(session):
+async def test_parent_leader_and_equivalence_expiry(session):
     from app.domain.courses.repository import CoursesRepository
     from app.domain.courses.service import CoursesService
 
     kurs = CoursesService(CoursesRepository())
     leader = uuid4()
     for actor in [None, leader]:
-        with pytest.raises(PermissionError):
+        with pytest.raises(CourseRequirementAccessDeniedError):
             await kurs.set_requirement(1, 2, "off", manager=actor)
     await session.execute(
         text(
