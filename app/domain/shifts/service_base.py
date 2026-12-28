@@ -56,9 +56,14 @@ class ShiftsServiceBase:
     """
 
     def __init__(
-        self, repository: ShiftsRepository, clock: Callable[[], datetime] | None = None
+        self,
+        repository: ShiftsRepository,
+        clock: Callable[[], datetime] | None = None,
+        *,
+        absence_planner_roles: dict[int, set[int]] | None = None,
     ) -> None:
         self.repository = repository
+        self._absence_planner_roles = absence_planner_roles or {}
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def _today(self) -> date:

@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     app_env: Literal["development", "test", "production"] | None = Field(
         default=None
     )
+    # Group ID to local Planner verv IDs. Unconfigured Groups expose staffing only.
+    absence_planner_roles: dict[int, set[int]] = Field(default_factory=dict)
     # Development-harness credentials; refused in production.
     dev_admin_email: str | None = Field(default=None)
     dev_admin_password: str | None = Field(default=None)

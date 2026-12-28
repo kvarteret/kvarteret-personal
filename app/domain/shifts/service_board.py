@@ -23,6 +23,7 @@ from app.domain.shifts.facts import (
     descendants,
     full_name,
     oslo_day,
+    semester_of,
     verv_semesters,
     span_of,
 )
@@ -65,6 +66,16 @@ class BoardMixin(ShiftsServiceBase):
         now = self._clock()
         row = await self.repository.week_row(group_id, monday) or {}
         asked = await self._requests(shift_rows, {(group_id, monday): row})
+        # Board access can be inherited. Only current Planners of this Group see reasons.
+        roles = self._absence_planner_roles.get(group_id, set())
+        show_reasons = (
+            actor.auth_user_id is not None
+            and bool(roles)
+            and any(p["absence_message"] for p in facts.placements)
+            and await self.repository.holds_current_role(
+                actor.auth_user_id, group_id, semester_of(oslo_day(now)), roles
+            )
+        )
         views = []
         for shift in shift_rows:
             places, holders = [], []
@@ -76,7 +87,9 @@ class BoardMixin(ShiftsServiceBase):
                 for p in facts.placements:
                     if p["place_id"] != place_id:
                         continue
-                    placement_views.append(self._placement_view(facts, shift, p, now))
+                    placement_views.append(
+                        self._placement_view(facts, shift, p, now, show_reasons=show_reasons)
+                    )
                     status = facts.qualification(p["volunteer_id"], shift, kind)
                     approved, trains = facts.approved_and_trains(p["volunteer_id"], shift)
                     # An approved skiftleder counts on any place, also one they aren't qualified for.
@@ -130,7 +143,9 @@ class BoardMixin(ShiftsServiceBase):
             changed_after_publish_by=row.get("changed_after_publish_by"),
         )
 
-    def _placement_view(self, facts: Facts, shift: Row, p: Row, now: datetime) -> PlacementView:
+    def _placement_view(
+        self, facts: Facts, shift: Row, p: Row, now: datetime, *, show_reasons: bool
+    ) -> PlacementView:
         """One person on the board, with what the rules say about them now. Refusals become
         ``NoLongerAllowedWarning``: the placement stays, and the leader sees it must be fixed."""
         warnings: list[ShiftWarning] = []
@@ -159,7 +174,7 @@ class BoardMixin(ShiftsServiceBase):
             arrives_at=p["arrives_at"],
             leaves_at=p["leaves_at"],
             absent=p["absent"],
-            absence_message=p["absence_message"],
+            absence_message=p["absence_message"] if show_reasons and p["absent"] else None,
             wish=facts.wish(p["volunteer_id"], shift),
             warnings=warnings,
         )

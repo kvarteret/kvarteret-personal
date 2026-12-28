@@ -150,3 +150,21 @@ async def test_own_placements_wait_for_the_week_to_be_published(places, client, 
 
     mine = (await client.get(f"{BASE}/placements")).json()
     assert draft.shift_id in [p["shift_id"] for p in mine]
+
+
+async def test_absence_reason_stays_out_of_mobile_responses(places, client) -> None:
+    taken = await client.post(f"{BASE}/places/{places['skjenker1']}/placement")
+    placement_id = taken.json()["placement"]["placement_id"]
+    url = f"{BASE}/placements/{placement_id}/absence"
+    for payload in ({}, {"message": "synthetic-private-marker"}):
+        reported = await client.post(url, json=payload)
+        assert reported.status_code == 200 and reported.json()["absent"]
+        mine = await client.get(f"{BASE}/placements")
+        assert mine.json()[0]["absent"]
+        free = await client.get(f"{BASE}/free-places", params={"first": WEEK.isoformat()})
+        assert free.status_code == 200
+        withdrawn = await client.delete(url)
+        assert withdrawn.status_code == 200 and not withdrawn.json()["absent"]
+        for response in (reported, mine, free, withdrawn):
+            assert "absence_message" not in response.text
+            assert "synthetic-private-marker" not in response.text
