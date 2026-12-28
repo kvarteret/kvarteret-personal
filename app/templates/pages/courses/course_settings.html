@@ -1,0 +1,97 @@
+{% from "components/shared/ui_macros.html" import form_field %}
+{% set base = '/courses/' ~ course.course_id %}
+{% macro group_row(group, required) %}
+  <div class="flex flex-wrap items-center justify-between gap-2 border-t border-stone-300 py-3">
+    <div>
+      <a class="font-medium text-stone-900" href="/groups/{{ group.group_id }}">{{ group.group_name }}</a>
+      <div class="text-sm text-stone-600">{{ ('Eget krav' if required else 'Slått av her') if group.local else 'Arvet fra ' ~ group.source }}</div>
+      {% if group.editable and group.affected %}
+        <p class="text-sm text-stone-600">Gjelder også {{ group.affected|join(', ') }}</p>
+      {% endif %}
+    </div>
+    {% if group.editable %}
+      <form class="flex flex-wrap items-center gap-3" method="post" action="{{ base }}/requirements">
+        <input type="hidden" name="group" value="{{ group.group_id }}">
+        {% if group.local and group.has_parent %}
+          <button class="text-sm underline" type="submit" name="mode" value="inherit" aria-label="Fjern lokalt valg for {{ group.group_name }}">Følg hovedgruppen</button>
+        {% endif %}
+        <button class="min-h-10 rounded border border-stone-400 bg-white px-3 text-sm font-semibold hover:bg-stone-100" type="submit" name="mode" value="{{ ("off" if group.has_parent else "inherit") if required else "on" }}">{{ 'Fjern krav' if required else 'Slå på krav' }}</button>
+      </form>
+    {% endif %}
+  </div>
+{% endmacro %}
+<section id="requirements" class="scroll-mt-56 mt-6 grid gap-3 border-t border-stone-400 pt-5">
+  <h2 class="text-2xl font-medium tracking-tight">Påbudte grupper</h2>
+  {% if not course.active %}<p class="font-medium">Kravene nedenfor gjelder først når kurset aktiveres igjen.</p>{% endif %}
+  {% if can_manage_course %}
+    <p class="text-sm text-stone-600">Undergrupper følger hovedgruppen til de får et eget valg. «Fjern krav» slår av kravet lokalt. Velg «Følg hovedgruppen» for å fjerne et lokalt valg.</p>
+  {% endif %}
+  <div>
+    {% for group in course.required_groups %}{{ group_row(group, true) }}
+    {% else %}<p>Ingen grupper har krav om dette kurset.</p>{% endfor %}
+  </div>
+  {% if course.exceptions %}
+    <h3 class="font-semibold">Lokale unntak</h3>
+    <div>{% for group in course.exceptions %}{{ group_row(group, false) }}{% endfor %}</div>
+  {% endif %}
+  {% if course.available %}
+    <form class="grid gap-2 sm:flex sm:flex-wrap sm:items-end" method="post" action="{{ base }}/requirements">
+      <input type="hidden" name="mode" value="on">
+      {% call form_field("Nytt krav", "min-w-0 flex-1") %}
+        <select class="app-input min-w-0" name="group" required>
+          <option value="">Velg gruppe</option>
+          {% for g in course.available %}<option value="{{ g.group_id }}">{{ g.group_name }}{% if g.affected %} · også {{ g.affected|join(', ') }}{% endif %}</option>{% endfor %}
+        </select>
+      {% endcall %}
+      <button class="app-button-secondary" type="submit">Legg til gruppe</button>
+    </form>
+  {% endif %}
+</section>
+{% macro impact(other, adding) %}
+  <div class="grid gap-3 border-l-2 border-stone-400 bg-white/50 p-4 text-sm">
+    <h3 class="font-semibold">Berørte grupper i hele Kvarteret</h3>
+    <p>{{ 'En gyldig fullføring av det andre kurset vil også telle for disse kravene.' if adding else 'En fullføring av det andre kurset vil ikke lenger telle for disse kravene.' }}</p>
+    {% for name, active, names in [(course.name, course.active, course.required_groups|map(attribute='group_name')|list), (other.name, other.active, other.groups)] %}
+      <div>
+        <strong>{{ name }}</strong>
+        <p>{% if not active %}Inaktivt kurs. Ingen aktive krav.{% elif names %}{{ names|join(', ') }}{% else %}Ingen gruppekrav.{% endif %}</p>
+      </div>
+    {% endfor %}
+    {% if not course.active or not other.active %}
+      <p>Tidligere fullføringer av et inaktivt kurs kan fortsatt oppfylle krav til et aktivt kurs mens koblingen finnes.</p>
+    {% endif %}
+    <form method="post" action="{{ base }}/equivalents">
+      <input type="hidden" name="other" value="{{ other.course_id }}">
+      <button class="app-button-secondary" type="submit" name="enabled" value="{{ 'true' if adding else 'false' }}">{{ 'Bekreft kobling' if adding else 'Bekreft fjerning' }}</button>
+    </form>
+  </div>
+{% endmacro %}
+<section id="equivalents" class="scroll-mt-56 mt-6 grid gap-3 border-t border-stone-400 pt-5">
+  <h2 class="text-2xl font-medium tracking-tight">Likeverdige kurs</h2>
+  <p class="text-sm text-stone-600">En gyldig fullføring av ett av de to kursene oppfyller begge kravene i Skiftlista. Koblingen gjelder begge veier, bare for dette paret. Historikken beholdes.</p>
+  {% for other in course.equivalents %}
+    <div class="grid gap-2 border-t border-stone-300 py-2">
+      <a href="/courses/{{ other.course_id }}">{{ other.name }}</a>
+      {% if is_admin %}
+        <details>
+          <summary class="cursor-pointer text-sm underline">Fjern kobling</summary>
+          {{ impact(other, false) }}
+        </details>
+      {% endif %}
+    </div>
+  {% else %}<p>Ingen koblede kurs.</p>{% endfor %}
+  {% if preview %}
+    {{ impact(preview, true) }}
+    <a href="{{ base }}#equivalents" class="text-sm underline">Avbryt og velg et annet kurs</a>
+  {% elif is_admin and course.candidates %}
+    <form method="get" action="{{ base }}#equivalents" class="grid gap-2 sm:flex sm:flex-wrap sm:items-end">
+      {% call form_field("Nytt likeverdig kurs", "min-w-0 flex-1") %}
+        <select class="app-input min-w-0" name="alternative" required>
+          <option value="">Velg kurs</option>
+          {% for c in course.candidates %}<option value="{{ c.course_id }}">{{ c.name }}{% if not c.active %} (inaktivt){% endif %}</option>{% endfor %}
+        </select>
+      {% endcall %}
+      <button class="app-button-secondary" type="submit">Vis berørte grupper</button>
+    </form>
+  {% endif %}
+</section>

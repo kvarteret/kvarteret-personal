@@ -207,6 +207,60 @@
         "title": "Body_configure_individual_access_admin_accounts__account_id__access_post",
         "type": "object"
       },
+      "Body_course_equivalent_courses__course_id__equivalents_post": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "other": {
+            "title": "Other",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "other",
+          "enabled"
+        ],
+        "title": "Body_course_equivalent_courses__course_id__equivalents_post",
+        "type": "object"
+      },
+      "Body_course_requirement_courses__course_id__requirements_post": {
+        "properties": {
+          "group": {
+            "title": "Group",
+            "type": "integer"
+          },
+          "mode": {
+            "enum": [
+              "on",
+              "off",
+              "inherit"
+            ],
+            "title": "Mode",
+            "type": "string"
+          }
+        },
+        "required": [
+          "group",
+          "mode"
+        ],
+        "title": "Body_course_requirement_courses__course_id__requirements_post",
+        "type": "object"
+      },
+      "Body_course_status_courses__course_id__status_post": {
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "active"
+        ],
+        "title": "Body_course_status_courses__course_id__status_post",
+        "type": "object"
+      },
       "Body_courses_add_completion_courses__course_id__completions_post": {
         "properties": {
           "term": {
@@ -9607,6 +9661,31 @@
               ],
               "title": "Q"
             }
+          },
+          {
+            "in": "query",
+            "name": "group",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "title": "Group",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "active",
+                "inactive"
+              ],
+              "title": "State",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -9728,6 +9807,22 @@
             "schema": {
               "title": "Course Id",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "alternative",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Alternative"
             }
           }
         ],
@@ -9890,6 +9985,147 @@
           }
         },
         "summary": "Courses Delete Completion"
+      }
+    },
+    "/courses/{course_id}/equivalents": {
+      "post": {
+        "operationId": "course_equivalent_courses__course_id__equivalents_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "title": "Course Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_course_equivalent_courses__course_id__equivalents_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Course Equivalent"
+      }
+    },
+    "/courses/{course_id}/requirements": {
+      "post": {
+        "operationId": "course_requirement_courses__course_id__requirements_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "title": "Course Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_course_requirement_courses__course_id__requirements_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Course Requirement"
+      }
+    },
+    "/courses/{course_id}/status": {
+      "post": {
+        "operationId": "course_status_courses__course_id__status_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "course_id",
+            "required": true,
+            "schema": {
+              "title": "Course Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_course_status_courses__course_id__status_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Course Status"
       }
     },
     "/feedback": {

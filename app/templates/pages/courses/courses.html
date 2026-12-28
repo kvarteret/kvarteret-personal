@@ -1,40 +1,64 @@
 {% extends "layouts/base.html" %}
 
+{% from "components/shared/ui_macros.html" import form_field, page_header %}
+
 {% block page_content %}
-  <section class="grid gap-7">
-    <header class="grid justify-items-center gap-3 pt-3 text-center">
-      <h1 class="text-5xl leading-none font-light tracking-tight text-stone-900 md:text-7xl">Kurs</h1>
-    </header>
-
-    <form action="/courses" class="app-panel" method="get">
-      <div class="flex flex-col gap-4 lg:flex-row lg:items-end">
-        <label class="grid flex-1 gap-1" for="q">
-          <span class="text-sm text-stone-500">Filtrer kurs</span>
-          <input class="app-input" id="q" name="q" placeholder="Søk etter kurs" type="search" value="{{ query }}">
-        </label>
-        <div class="flex flex-wrap gap-3">
-          <button class="app-button" type="submit">Søk</button>
-          {% if can_manage_course %}
-            <a class="app-button-secondary" href="/courses/new">Opprett kurs</a>
-          {% endif %}
-        </div>
-      </div>
+  <section class="grid min-w-0 gap-6">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      {{ page_header(None, "Kurs") }}
+      {% if can_manage_course %}<a class="app-button" href="/courses/new">Opprett kurs</a>{% endif %}
+    </div>
+    <form action="/courses" class="app-panel grid gap-4 md:grid-cols-2 lg:grid-cols-[1fr_1fr_auto_auto] lg:items-end" method="get">
+      {% call form_field("Søk etter kurs", "min-w-0") %}
+        <input class="app-input" name="q" placeholder="Navn eller beskrivelse" type="search" value="{{ query }}">
+      {% endcall %}
+      {% call form_field("Gruppe", "min-w-0") %}
+        <select name="group" class="app-input min-w-0">
+          <option value="0">Hele Kvarteret</option>
+          {% for id, name in overview.groups.items() %}
+            <option value="{{ id }}" {% if group == id %}selected{% endif %}>{{ name }}</option>
+          {% endfor %}
+        </select>
+      {% endcall %}
+      {% call form_field("Status") %}
+        <select name="state" class="app-input">
+          {% for key,label in [('all','Alle kurs'), ('active','Aktive'), ('inactive','Inaktive')] %}
+            <option value="{{ key }}" {% if state == key %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      {% endcall %}
+      <button class="app-button-secondary" type="submit">Vis kurs</button>
     </form>
-
-    <section class="app-panel">
-      <div class="grid gap-0">
-        {% for course in courses %}
-          <a class="grid gap-3 border-b border-stone-300 py-4 text-stone-900 no-underline transition hover:bg-white/60 md:grid-cols-3 md:items-center" href="/courses/{{ course.course_id }}">
-            <div>
-              <div class="text-lg font-medium tracking-tight">{{ course.name }}</div>
+    <section class="app-panel min-w-0">
+      <h2 class="text-2xl font-medium">{{ overview.groups.get(group, 'Hele Kvarteret') }} · {{ courses|length }} kurs</h2>
+      <p class="mt-2 mb-4 text-sm text-stone-600">
+        {% if group %}Medlemmer dette semesteret, inkludert undergrupper.{% endif %}
+        Hver frivillig telles én gang per kurs. Alle semestre teller, også eldre fullføringer. Likeverdige kurs telles separat.
+      </p>
+      {% for course in courses %}
+        <a class="grid gap-3 border-t border-stone-300 py-5 text-stone-900 no-underline hover:bg-white/60 md:grid-cols-[2fr_1fr_1.4fr] md:items-start" href="/courses/{{ course.course_id }}">
+          <div class="min-w-0 break-words">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="text-xl font-medium tracking-tight">{{ course.name }}</h3>
+              <span class="rounded-full px-3 py-1 text-xs font-semibold {{ 'bg-green-100 text-green-900' if course.active else 'bg-stone-200 text-stone-700' }}">{{ 'Aktivt' if course.active else 'Inaktivt' }}</span>
             </div>
-            <div class="text-sm text-stone-700">{{ course.description or "Ingen beskrivelse" }}</div>
-            <div class="text-sm text-stone-500">{{ course.created_at.strftime("%Y-%m-%d") if course.created_at else "Ingen dato" }}</div>
-          </a>
-        {% else %}
-          <div class="py-10 text-center text-sm text-stone-600">Ingen kurs matchet dette søket.</div>
-        {% endfor %}
-      </div>
+            {% if course.description %}<p class="mt-1 text-sm text-stone-600">{{ course.description }}</p>{% endif %}
+            {% if course.equivalents %}<p class="mt-2 text-sm">Likeverdig med {{ course.equivalents|join(', ') }}</p>{% endif %}
+          </div>
+          <div>
+            <strong>{{ course.people }}{% if group %} av {{ overview.members }}{% endif %}</strong> har fullført
+            {% if course.latest %}<p class="text-sm text-stone-600">Sist fullført {{ course.latest }}</p>{% endif %}
+          </div>
+          <div>
+            {% if course.groups %}
+              <strong>Påbudt i {{ course.groups|length }} {{ 'gruppe' if course.groups|length == 1 else 'grupper' }}</strong>
+              <p class="text-sm text-stone-600">{{ course.groups|join(', ') }}</p>
+            {% else %}{{ 'Ingen gruppekrav' if course.active else 'Gruppekrav satt på pause' }}{% endif %}
+          </div>
+        </a>
+      {% else %}
+        <p class="py-6">Ingen kurs matchet søket. <a href="/courses">Vis alle kurs</a></p>
+      {% endfor %}
     </section>
   </section>
 {% endblock %}

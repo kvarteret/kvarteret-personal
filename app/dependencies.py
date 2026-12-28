@@ -12,6 +12,7 @@ from app.auth.password_reset_service import PasswordResetService
 from app.db.rate_limit import RateLimiter
 from app.auth.models import AuthenticatedUser, WebSession
 from app.auth.roles import UserRole
+from app.auth.permissions import get_current_user
 from app.media_tokens import MediaTokenService
 from app.runtime import ApplicationContainer
 from app.domain.agent_chat.service import AgentChatService
@@ -66,10 +67,6 @@ def get_request_auth_context(request: Request) -> RequestAuthContext:
         session=getattr(request.state, "session", None),
         user=getattr(request.state, "current_user", None),
     )
-
-
-def get_current_user(request: Request) -> AuthenticatedUser | None:
-    return getattr(request.state, "current_user", None)
 
 
 def require_authenticated_user(

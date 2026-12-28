@@ -162,7 +162,7 @@ class Facts:
         for row in await repo.memberships(volunteer_ids, verv_terms):
             memberships[row["volunteer_id"]][row["semester"]].add(row["group_id"])
 
-        chains = {g: set(ancestors(g, tree)) for g in group_ids}
+        chains = {g: ancestors(g, tree) for g in group_ids}
         all_chain_groups = set().union(*chains.values()) if chains else set()
         qualifications = await repo.qualifications(volunteer_ids, all_chain_groups)
         required = {}
